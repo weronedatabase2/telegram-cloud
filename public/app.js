@@ -22,7 +22,7 @@ const els = {
   folderTree: $('folder-tree'), storageSummary: $('storage-summary'), sidebarChat: $('sidebar-chat'),
   btnLogout: $('btn-logout'), btnAccount: $('btn-account'),
   searchInput: $('search-input'), btnClearSearch: $('btn-clear-search'),
-  btnTheme: $('btn-theme'), themeMoon: $('theme-moon'), themeSun: $('theme-sun'),
+  btnTheme: $('btn-theme'),
   breadcrumb: $('breadcrumb'), btnBack: $('btn-back'), btnRefresh: $('btn-refresh'),
   layoutToggle: $('layout-toggle'), viewGridBtn: $('view-grid-btn'), viewListBtn: $('view-list-btn'),
   loading: $('loading'), content: $('content'),
@@ -287,7 +287,6 @@ const icon = (name, cls = 'size-5') => `<svg class="${cls}" viewBox="0 0 24 24" 
 function isDark() { return document.documentElement.classList.contains('dark'); }
 function updateThemeUI() {
   const dark = isDark();
-  els.themeMoon.hidden = dark; els.themeSun.hidden = !dark;
   els.btnTheme.title = dark ? 'Light mode' : 'Dark mode';
   els.btnTheme.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
 }
