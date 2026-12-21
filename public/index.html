@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131314" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Telegram Cloud" />
+  <meta name="description" content="Your files, stored in Telegram. Simple, fast and installable." />
+  <script>
+    try {
+      var pref = localStorage.getItem('tg-theme-pref') || 'system';
+      var dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    } catch (e) {}
+  </script>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <title>My Drive — Telegram Cloud</title>
+  <script src="./tailwind.js"></script>
+  <style type="text/tailwindcss">
+    @custom-variant dark (&:where(.dark, .dark *));
+    @theme { --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  </style>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+
+<body class="min-h-dvh bg-[#f8fafd] font-sans text-[#1f1f1f] antialiased dark:bg-[#131314] dark:text-[#e3e3e3]">
+  <!-- Setup -->
+  <main id="setup-view" class="flex min-h-dvh items-center justify-center px-4 py-10">
+    <section class="w-full max-w-md rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="setup-title">
+      <div class="mb-6 flex items-center gap-3">
+        <span class="grid size-12 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
+          <svg class="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
+        </span>
+        <div>
+          <h1 id="setup-title" class="text-2xl font-medium tracking-tight">My Drive</h1>
+          <p class="text-sm text-[#5f6368] dark:text-[#9aa0a6]">Your files in Telegram</p>
+        </div>
+      </div>
+
+      <div id="setup-step-1">
+        <label for="token-input" class="mb-2 block text-sm font-medium">Bot token</label>
+        <div class="relative">
+          <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+                 placeholder="123456789:AA…" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 pr-14 text-base outline-none transition placeholder:text-[#80868b] focus:border-[#0b57d0] focus:ring-2 focus:ring-[#0b57d0]/20 dark:border-[#8e918f]" />
+          <button id="btn-toggle-token" type="button" class="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-r-2xl text-[#5f6368] dark:text-[#9aa0a6]" aria-label="Show token" aria-pressed="false">
+            <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <p id="setup-error" class="mt-3 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
+        <button id="btn-validate" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] text-base font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-60">Continue</button>
+        <details class="group mt-6 text-sm">
+          <summary class="cursor-pointer font-medium text-[#0b57d0] dark:text-[#a8c7fa]">How do I get a token?</summary>
+          <ol class="mt-3 list-decimal space-y-1 pl-5 text-[#5f6368] dark:text-[#9aa0a6]">
+            <li>Open <a class="font-medium text-[#0b57d0] dark:text-[#a8c7fa]" href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> in Telegram.</li>
+            <li>Send <code>/newbot</code> and follow its instructions.</li>
+            <li>Copy the token it gives you and paste it above.</li>
+          </ol>
+        </details>
+        <p class="mt-5 text-xs leading-5 text-[#80868b]">Your token stays in this tab. Files can be up to 50 MB each.</p>
+      </div>
+
+      <div id="setup-step-2" hidden>
+        <p class="flex items-center gap-3 rounded-2xl bg-[#f0f4f9] px-4 py-3 dark:bg-white/5">
+          <span id="bot-avatar" class="grid size-10 shrink-0 place-items-center rounded-full bg-[#0b57d0] font-medium text-white">B</span>
+          <span class="min-w-0"><span id="bot-name" class="block truncate font-medium">Bot</span><span id="bot-username" class="block truncate text-sm text-[#5f6368] dark:text-[#9aa0a6]"></span></span>
+        </p>
+        <label for="chats-select" class="mb-2 mt-6 block text-sm font-medium">Save files to</label>
+        <select id="chats-select" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 outline-none focus:border-[#0b57d0] dark:border-[#8e918f] dark:[color-scheme:dark]"></select>
+        <p id="no-chats-help" class="mt-4 rounded-2xl bg-[#fef7e0] px-4 py-3 text-sm text-[#5f6368] dark:bg-[#3a2f13] dark:text-[#e3c46a]" hidden>
+          No chats yet. Open <a id="bot-telegram-link" class="font-medium underline" href="https://t.me/BotFather" target="_blank" rel="noopener">your bot</a> in Telegram, send <code>/start</code>, then tap Refresh.
+        </p>
+        <button id="btn-setup" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open My Drive</button>
+        <div class="mt-3 flex items-center justify-between">
+          <button id="btn-cancel-setup" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Back</button>
+          <button id="btn-refresh-chats" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Refresh</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- App -->
+  <div id="app-view" hidden class="flex min-h-dvh">
+    <div id="sidebar-scrim" class="fixed inset-0 z-40 bg-black/40 opacity-0 transition md:hidden" hidden></div>
+
+    <aside id="sidebar" class="fixed inset-y-0 left-0 z-50 flex w-72 -translate-x-full flex-col bg-[#f0f4f9] p-4 transition-transform duration-300 dark:bg-[#1f1f1f] md:sticky md:top-0 md:h-dvh md:translate-x-0 md:bg-[#f8fafd] md:dark:bg-[#131314]" aria-label="Drive">
+      <div class="flex h-16 items-center justify-between px-2 md:hidden">
+        <span class="font-medium">My Drive</span>
+        <button id="btn-sidebar-close" type="button" class="icon-btn" aria-label="Close menu"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+
+      <button id="btn-new" type="button" class="mt-2 flex h-14 items-center gap-3 self-start rounded-full bg-white px-6 font-medium shadow-[0_1px_3px_rgba(60,64,67,.3),0_4px_8px_rgba(60,64,67,.15)] transition hover:shadow-[0_2px_6px_rgba(60,64,67,.3)] dark:bg-[#2b2b2b] dark:text-white dark:ring-1 dark:ring-white/10">
+        <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg> New
+      </button>
+
+      <nav class="mt-6 space-y-1" aria-label="Views">
+        <button id="nav-drive" type="button" class="nav-item is-active">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/></svg>
+          <span>My Drive</span>
+        </button>
+        <button id="nav-recent" type="button" class="nav-item">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>
+          <span>Recent</span>
+        </button>
+      </nav>
+
+      <div class="mt-8 min-h-0 flex-1 overflow-y-auto">
+        <h2 class="px-4 pb-2 text-xs font-medium uppercase tracking-wider text-[#80868b]">Folders</h2>
+        <nav id="folder-tree" class="space-y-1" aria-label="Folders"></nav>
+      </div>
+
+      <div class="border-t border-[#dde3ea] pt-4 dark:border-white/10">
+        <p class="px-4 text-sm text-[#5f6368] dark:text-[#9aa0a6]"><span id="storage-summary">—</span></p>
+        <p id="sidebar-chat" class="truncate px-4 pb-2 pt-1 text-xs text-[#80868b]"></p>
+        <button id="btn-logout" type="button" class="nav-item !text-[#b3261e] dark:!text-[#f2b8b5]">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3M10 8l-4 4 4 4M6 12h11"/></svg>
+          <span>Log out</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="flex min-w-0 flex-1 flex-col">
+      <header class="sticky top-0 z-30 flex h-16 items-center gap-2 bg-[#f8fafd]/95 px-3 backdrop-blur sm:gap-3 sm:px-5 dark:bg-[#131314]/95">
+        <button id="btn-open-sidebar" type="button" class="icon-btn md:hidden" aria-label="Open menu"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+        <div class="hidden items-center gap-2.5 pr-1 lg:flex" aria-hidden="true">
+          <svg class="size-9" viewBox="0 0 48 48"><path fill="#34a853" d="M17.5 4h13L42 24.5 34.5 38H13.5L6 24.5Z"/><path fill="#fbbc04" d="m17.5 4-11.5 20L13.5 38l8.5-15.5Z" opacity=".92"/><path fill="#4285f4" d="M30.5 4h-13L22 22.5 13.5 38H34.5l7.5-13.5Z" opacity=".9"/></svg>
+          <span class="text-[22px] font-normal tracking-tight">Drive</span>
+        </div>
+        <label class="mx-auto flex h-12 min-w-0 flex-1 max-w-2xl items-center gap-3 rounded-full bg-[#edf2fc] px-4 transition focus-within:bg-white focus-within:shadow-md dark:bg-[#303134] dark:focus-within:bg-[#303134]">
+          <svg class="size-6 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.8-4.8"/></svg>
+          <span class="sr-only">Search</span>
+          <input id="search-input" type="search" placeholder="Search in Drive" autocomplete="off" spellcheck="false" enterkeyhint="search" class="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-[#5f6368] dark:placeholder:text-[#9aa0a6] [&::-webkit-search-cancel-button]:hidden" />
+          <button id="btn-clear-search" type="button" class="grid shrink-0 place-items-center" aria-label="Clear search" hidden><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </label>
+        <button id="btn-theme" type="button" class="icon-btn shrink-0" aria-label="Switch to dark mode" title="Dark mode">
+          <svg id="theme-moon" class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4 6.8 6.8 0 0 0 20 14.5Z"/></svg>
+          <svg id="theme-sun" class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button id="btn-account" type="button" class="grid size-10 shrink-0 place-items-center rounded-full bg-[#0b57d0] font-medium text-white" aria-label="Account" aria-haspopup="menu">B</button>
+      </header>
+
+      <main id="main-pane" class="mx-auto w-full max-w-6xl flex-1 px-4 pb-32 pt-4 sm:px-6 md:pb-16">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex min-w-0 items-center gap-1">
+            <button id="btn-back" type="button" class="icon-btn mr-1 hidden shrink-0" aria-label="Back"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
+            <nav id="breadcrumb" class="flex min-w-0 items-center gap-1 text-xl font-medium sm:text-2xl" aria-label="Location"></nav>
+          </div>
+          <div class="flex shrink-0 items-center gap-1" role="group" aria-label="View">
+            <button id="btn-refresh" type="button" class="icon-btn hide-xs" aria-label="Refresh"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
+            <div class="flex rounded-full bg-[#e9eef6] p-1 dark:bg-white/10" role="group" aria-label="Layout">
+              <button id="view-grid-btn" type="button" class="view-btn" aria-label="Grid view" aria-pressed="false"><svg class="size-5" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
+              <button id="view-list-btn" type="button" class="view-btn" aria-label="List view" aria-pressed="false"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
+            </div>
+          </div>
+        </div>
+
+        <div id="loading" class="grid place-items-center py-24" hidden><span class="spinner" aria-label="Loading"></span></div>
+
+        <section id="content" aria-label="Files">
+          <div id="folders-section" hidden>
+            <h2 class="pb-2 pt-6 text-sm font-medium text-[#5f6368] dark:text-[#9aa0a6]">Folders</h2>
+            <div id="folders-container"></div>
+          </div>
+          <div id="files-section" hidden>
+            <h2 id="files-heading" class="pb-2 pt-6 text-sm font-medium text-[#5f6368] dark:text-[#9aa0a6]">Files</h2>
+            <div id="files-container"></div>
+          </div>
+          <div id="empty-state" class="grid place-items-center px-4 py-20 text-center" hidden>
+            <svg class="size-20 text-[#9aa0a6]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/></svg>
+            <h2 id="empty-title" class="mt-4 text-xl font-medium">No files yet</h2>
+            <p id="empty-msg" class="mt-1 max-w-xs text-sm text-[#5f6368] dark:text-[#9aa0a6]">Tap New to add files or a folder.</p>
+            <button id="btn-empty-upload" type="button" class="mt-5 h-11 rounded-full bg-[#0b57d0] px-6 font-medium text-white hover:bg-[#0842a0]">Upload</button>
+          </div>
+        </section>
+      </main>
+
+      <nav id="mobile-nav" class="fixed inset-x-0 bottom-0 z-30 border-t border-[#dde3ea] bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden dark:bg-[#1f1f1f]/95 dark:border-white/10" aria-label="Primary">
+        <div class="mx-auto grid max-w-md grid-cols-4 px-2">
+          <button id="m-nav-drive" type="button" class="mobile-nav-btn is-active"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/></svg><span>Home</span></button>
+          <button id="m-nav-recent" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg><span>Recent</span></button>
+          <button id="m-nav-new" type="button" class="mobile-nav-btn"><span class="grid size-11 -translate-y-3 place-items-center rounded-full bg-[#0b57d0] text-white shadow-lg"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></span><span class="-mt-3">New</span></button>
+          <button id="m-nav-menu" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span>Menu</span></button>
+        </div>
+      </nav>
+    </div>
+  </div>
+
+  <input id="upload-input" type="file" multiple class="hidden" />
+  <input id="folder-input" type="file" multiple webkitdirectory directory class="hidden" />
+
+  <div id="drag-overlay" class="pointer-events-none fixed inset-3 z-[70] hidden place-items-center rounded-[2rem] border-2 border-dashed border-[#0b57d0] bg-white/80 backdrop-blur-sm dark:bg-black/60" aria-hidden="true">
+    <div class="text-center"><p class="text-2xl font-medium">Drop to upload</p><p class="mt-1 text-sm text-[#5f6368] dark:text-[#9aa0a6]">Up to 50 MB per file</p></div>
+  </div>
+
+  <div id="menu" class="menu-card" role="menu" hidden></div>
+  <div id="toast" class="fixed bottom-24 left-1/2 z-[80] w-[min(92vw,28rem)] -translate-x-1/2 rounded-xl bg-[#202124] px-4 py-3.5 text-sm text-white shadow-2xl md:bottom-6 dark:bg-[#e8eaed] dark:text-[#202124]" role="status" aria-live="polite" hidden></div>
+
+  <section id="upload-panel" class="fixed bottom-20 right-3 z-[75] w-[min(92vw,22rem)] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10 md:bottom-5 md:right-5 dark:bg-[#2b2b2b] dark:ring-white/10" aria-label="Uploads" hidden>
+    <div class="flex items-center justify-between px-4 py-3"><h2 class="font-medium">Uploading</h2><button id="btn-upload-close" type="button" class="icon-btn !size-9" aria-label="Close uploads"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <ul id="upload-list" class="max-h-64 space-y-3 overflow-y-auto px-4 pb-4"></ul>
+  </section>
+
+  <!-- Dialogs -->
+  <div id="prompt-modal" class="modal-overlay" hidden>
+    <form id="prompt-form" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
+      <h2 id="prompt-title" class="text-xl font-medium">New folder</h2>
+      <label id="prompt-label" for="prompt-input" class="sr-only">Name</label>
+      <input id="prompt-input" type="text" autocomplete="off" maxlength="120" class="mt-5 h-14 w-full rounded-xl border border-[#747775] bg-transparent px-4 outline-none focus:border-[#0b57d0] focus:ring-2 focus:ring-[#0b57d0]/20 dark:border-[#8e918f]" />
+      <p id="prompt-error" class="mt-2 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
+      <div class="mt-6 flex justify-end gap-2">
+        <button id="btn-prompt-cancel" type="button" class="dialog-btn">Cancel</button>
+        <button id="btn-prompt-confirm" type="submit" class="dialog-btn-primary">Create</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="move-modal" class="modal-overlay" hidden>
+    <form id="move-form" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="move-title">
+      <h2 id="move-title" class="text-xl font-medium">Move to…</h2>
+      <p id="move-desc" class="mt-1 truncate text-sm text-[#5f6368] dark:text-[#9aa0a6]"></p>
+      <div id="move-options" class="mt-4 max-h-72 space-y-1 overflow-y-auto" role="radiogroup" aria-label="Destination"></div>
+      <div class="mt-6 flex justify-end gap-2">
+        <button id="btn-move-cancel" type="button" class="dialog-btn">Cancel</button>
+        <button id="btn-move-confirm" type="submit" class="dialog-btn-primary">Move</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="delete-modal" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-desc">
+      <h2 id="delete-title" class="text-xl font-medium">Delete?</h2>
+      <p id="delete-desc" class="mt-2 text-[#5f6368] dark:text-[#9aa0a6]"></p>
+      <div class="mt-6 flex justify-end gap-2">
+        <button id="btn-delete-cancel" type="button" class="dialog-btn">Cancel</button>
+        <button id="btn-delete-confirm" type="button" class="dialog-btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="preview-modal" class="modal-overlay !bg-black/80" hidden>
+    <div class="flex max-h-dvh w-full max-w-4xl flex-col p-3 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+      <div class="flex items-center gap-2 pb-3 text-white">
+        <h2 id="preview-title" class="min-w-0 flex-1 truncate text-base font-medium">Preview</h2>
+        <a id="preview-download" href="#" class="rounded-full bg-white/15 px-4 py-2 text-sm font-medium hover:bg-white/25">Download</a>
+        <button id="btn-preview-close" type="button" class="icon-btn !text-white" aria-label="Close preview"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="grid min-h-0 flex-1 place-items-center overflow-hidden rounded-2xl bg-black">
+        <img id="preview-img" alt="" class="max-h-[72dvh] w-auto object-contain" hidden />
+        <video id="preview-video" controls playsinline class="max-h-[72dvh] w-full" hidden></video>
+      </div>
+    </div>
+  </div>
+
+  <div id="install-bar" class="fixed inset-x-3 bottom-20 z-[60] flex items-center gap-3 rounded-2xl bg-[#202124] p-3 text-white shadow-2xl md:left-auto md:right-5 md:w-96 dark:bg-[#e8eaed] dark:text-[#202124]" hidden>
+    <p class="min-w-0 flex-1 text-sm"><strong class="block font-medium">Install Drive</strong><span class="opacity-80">Add it to your home screen.</span></p>
+    <button id="btn-install" type="button" class="rounded-full bg-[#0b57d0] px-4 py-2 text-sm font-medium text-white">Install</button>
+    <button id="btn-install-close" type="button" class="px-2" aria-label="Dismiss install prompt">✕</button>
+  </div>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

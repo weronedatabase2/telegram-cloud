@@ -1,0 +1,25 @@
+{
+  "name": "Telegram Cloud",
+  "short_name": "My Drive",
+  "description": "Your files, stored in Telegram.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0b57d0",
+  "background_color": "#f8fafd",
+  "dir": "ltr",
+  "lang": "en",
+  "categories": [
+    "productivity",
+    "utilities"
+  ],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "scope": "./"
+}

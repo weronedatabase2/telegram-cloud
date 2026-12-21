@@ -1,0 +1,15 @@
+# Local runtime state (do not commit)
+storage.db
+storage.db-journal
+.env
+.tmp/
+*.log
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# OS / editor
+.DS_Store
+*.swp
