@@ -10,7 +10,8 @@
  *  - Live smoothed MB/s transfer speed and ETA
  */
 (() => {
-  const CHUNK_SIZE = 19 * 1024 * 1024; // 19 MiB (19,922,944 B < 20,000,000 B Telegram getFile limit)
+  const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB (fast & timeout-safe on mobile/Wi-Fi, < 20 MB Telegram getFile limit)
+  const INITIAL_UPLOAD_CONCURRENCY = 2;
   const MAX_UPLOAD_CONCURRENCY = 3;
   const MAX_DOWNLOAD_CONCURRENCY = 4;
   const DOWNLOAD_WINDOW_BUFFER = 6; // max chunks held in RAM while awaiting sequential disk write
@@ -157,16 +158,46 @@
     });
   }
 
+  function extractTelegramFile(result) {
+    if (!result || typeof result !== 'object') return null;
+    const candidate =
+      result.document ||
+      result.video ||
+      result.audio ||
+      result.animation ||
+      result.voice ||
+      result.sticker ||
+      (Array.isArray(result.photo) && result.photo.length ? result.photo[result.photo.length - 1] : null);
+    if (!candidate || !candidate.file_id) return null;
+    return {
+      file_id: String(candidate.file_id),
+      file_size: Number(candidate.file_size) || 0,
+      message_id: Number(result.message_id) || 0,
+    };
+  }
+
+  function formatUploadFailure(status, payload, rawText, fallback) {
+    const desc = payload?.error || payload?.description;
+    if (desc) return status ? `HTTP ${status}: ${desc}` : String(desc);
+    if (status === 0) return 'Network error (connection reset, timed out, or blocked)';
+    if (status === 413) return 'HTTP 413: Chunk too large for proxy';
+    if (status === 524) return 'HTTP 524: Upload timed out';
+    const snippet = String(rawText || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
+    return snippet ? `HTTP ${status}: ${snippet}` : (status ? `HTTP ${status} (${fallback})` : fallback);
+  }
+
   /* ---------------- Streaming XHR Upload with Abort & 429 Handling ---------------- */
   function xhrPostDocument({ workerUrl, token, chatId, blob, fileName, caption, onProgress, signal }) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
       const fd = new FormData();
       fd.append('chat_id', String(chatId));
+      fd.append('disable_content_type_detection', 'true');
       if (caption) fd.append('caption', caption);
       fd.append('document', blob, fileName);
 
       const xhr = new XMLHttpRequest();
+      xhr.timeout = 120000;
       const onAbort = () => xhr.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -179,7 +210,7 @@
         signal?.removeEventListener('abort', onAbort);
         let payload = {};
         try { payload = JSON.parse(xhr.responseText); } catch (e) {}
-        resolve({ status: xhr.status, payload });
+        resolve({ status: xhr.status, payload, rawText: xhr.responseText || '' });
       };
       xhr.onabort = () => {
         signal?.removeEventListener('abort', onAbort);
@@ -187,11 +218,11 @@
       };
       xhr.onerror = () => {
         signal?.removeEventListener('abort', onAbort);
-        resolve({ status: 0, payload: {} });
+        resolve({ status: 0, payload: {}, rawText: '' });
       };
       xhr.ontimeout = () => {
         signal?.removeEventListener('abort', onAbort);
-        resolve({ status: 0, payload: {} });
+        resolve({ status: 524, payload: {}, rawText: 'Request timed out' });
       };
       xhr.send(fd);
     });
@@ -459,12 +490,12 @@
     const tracker = createSpeedTracker();
     const totalSize = file.size;
 
-    // Fast path: single-document upload (<= 19 MiB)
+    // Fast path: single-document upload (<= 10 MiB)
     if (totalSize <= CHUNK_SIZE) {
       let lastLoaded = 0;
       for (let attempt = 0; attempt < 5; attempt++) {
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        const { status, payload } = await xhrPostDocument({
+        const { status, payload, rawText } = await xhrPostDocument({
           workerUrl, token, chatId, blob: file, fileName, caption: fileName,
           signal: controller.signal,
           onProgress: (loaded, total) => {
@@ -474,13 +505,13 @@
             controller.onProgress({ loaded: lastLoaded, total: totalSize, pct, rate, eta });
           },
         });
-        if (status >= 200 && status < 300 && payload?.ok && payload.result?.document?.file_id) {
-          const doc = payload.result.document;
+        const uploaded = (status >= 200 && status < 300 && payload?.ok) ? extractTelegramFile(payload.result) : null;
+        if (uploaded) {
           controller.onProgress({ loaded: totalSize, total: totalSize, pct: 100, rate: 0, eta: 0 });
           return {
-            file_id: String(doc.file_id),
-            file_size: Number(doc.file_size || totalSize),
-            message_id: Number(payload.result.message_id) || 0,
+            file_id: uploaded.file_id,
+            file_size: uploaded.file_size || totalSize,
+            message_id: uploaded.message_id,
             chunk_count: 0,
             chunk_manifest: null,
           };
@@ -492,10 +523,11 @@
           continue;
         }
         if ((status === 0 || status >= 500) && attempt < 4) {
+          controller.onProgress({ loaded: lastLoaded, total: totalSize, pct: Math.round((lastLoaded / totalSize) * 100), rate: 0, eta: 0, note: `Retrying (${attempt + 2}/5)…` });
           await sleepMs(1000 * Math.pow(2, attempt), controller.signal);
           continue;
         }
-        throw new Error(payload?.error || payload?.description || 'Upload failed.');
+        throw new Error(formatUploadFailure(status, payload, rawText, 'Upload failed'));
       }
       throw new Error('Upload failed after retries.');
     }
@@ -563,7 +595,7 @@
       });
     };
 
-    let concurrency = MAX_UPLOAD_CONCURRENCY;
+    let concurrency = INITIAL_UPLOAD_CONCURRENCY;
     let cleanStreak = 0;
     let cooldownUntil = 0;
     let queuePos = 0;
@@ -573,7 +605,9 @@
       const start = idx * useChunkSize;
       const end = Math.min(totalSize, start + useChunkSize);
       const chunkLen = end - start;
-      const chunkBlob = file.slice(start, end);
+      // Neutral binary MIME + .bin chunk name stops Telegram from trying to parse/transcode partial media chunks.
+      const chunkBlob = new Blob([file.slice(start, end)], { type: 'application/octet-stream' });
+      const chunkUploadName = `${fileName}.part${String(idx + 1).padStart(4, '0')}.bin`;
       const caption = `${fileName} part ${idx + 1}/${chunkCount}`;
 
       for (let attempt = 0; attempt < 6; attempt++) {
@@ -586,9 +620,10 @@
           await sleepMs(waitMs, controller.signal);
         }
 
+        const chunkStartedAt = performance.now();
         inFlightBytes.set(idx, 0);
-        const { status, payload } = await xhrPostDocument({
-          workerUrl, token, chatId, blob: chunkBlob, fileName, caption,
+        const { status, payload, rawText } = await xhrPostDocument({
+          workerUrl, token, chatId, blob: chunkBlob, fileName: chunkUploadName, caption,
           signal: controller.signal,
           onProgress: (loaded, total) => {
             const scaled = total > 0 ? Math.min(chunkLen, Math.round((loaded / total) * chunkLen)) : 0;
@@ -597,21 +632,28 @@
           },
         });
 
-        if (status >= 200 && status < 300 && payload?.ok && payload.result?.document?.file_id) {
+        const uploaded = (status >= 200 && status < 300 && payload?.ok) ? extractTelegramFile(payload.result) : null;
+        if (uploaded) {
           inFlightBytes.delete(idx);
-          const doc = payload.result.document;
+          const elapsedSec = (performance.now() - chunkStartedAt) / 1000;
           const entry = {
             chunk_index: idx,
-            telegram_file_id: String(doc.file_id),
-            telegram_message_id: Number(payload.result.message_id) || 0,
-            chunk_size: Number(doc.file_size || chunkLen),
+            telegram_file_id: uploaded.file_id,
+            telegram_message_id: uploaded.message_id,
+            chunk_size: uploaded.file_size || chunkLen,
           };
           completedMap.set(idx, entry);
           completedBytes += chunkLen;
-          cleanStreak++;
-          if (cleanStreak >= 6 && concurrency < MAX_UPLOAD_CONCURRENCY) {
-            concurrency++;
+          if (elapsedSec > 25 && concurrency > 1) {
+            // Slow connection: stay at lower concurrency so chunks finish reliably without timeouts.
+            concurrency = Math.max(1, concurrency - 1);
             cleanStreak = 0;
+          } else {
+            cleanStreak++;
+            if (cleanStreak >= 4 && elapsedSec < 6 && concurrency < MAX_UPLOAD_CONCURRENCY) {
+              concurrency++;
+              cleanStreak = 0;
+            }
           }
           await persistCheckpoint();
           emitProgress();
@@ -629,10 +671,13 @@
           continue;
         }
         if ((status === 0 || status >= 500) && attempt < 5) {
+          cleanStreak = 0;
+          concurrency = Math.max(1, concurrency - 1);
+          emitProgress(`Retrying chunk ${idx + 1}/${chunkCount} (${attempt + 2}/6)…`);
           await sleepMs(1000 * Math.pow(2, attempt), controller.signal);
           continue;
         }
-        throw new Error(payload?.error || payload?.description || `Chunk ${idx + 1}/${chunkCount} failed.`);
+        throw new Error(formatUploadFailure(status, payload, rawText, `Chunk ${idx + 1}/${chunkCount} failed`));
       }
       throw new Error(`Chunk ${idx + 1}/${chunkCount} failed after retries.`);
     };
@@ -641,11 +686,11 @@
       while (!fatalError) {
         await controller.waitIfPaused(() => tracker.reset(currentLoaded()));
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (queuePos >= pendingIndices.length) return;
         if (workerSlot >= concurrency) {
           await sleepMs(250, controller.signal);
           continue;
         }
-        if (queuePos >= pendingIndices.length) return;
         const idx = pendingIndices[queuePos++];
         try {
           await uploadChunkWithRetry(idx);
@@ -739,13 +784,14 @@
           emit();
         },
       });
-      const blob = new Blob([bytes], { type: mimeType });
+      const blob = new Blob([bytes], { type: isChunked ? 'application/octet-stream' : mimeType });
+      const uploadName = isChunked ? `${fileName}.part${String(idx + 1).padStart(4, '0')}.bin` : fileName;
       const caption = isChunked && chunkCount > 1 ? `${fileName} part ${idx + 1}/${chunkCount}` : fileName;
 
       for (let attempt = 0; attempt < 5; attempt++) {
         await controller.waitIfPaused(() => tracker.reset(doneBytes));
-        const { status, payload } = await xhrPostDocument({
-          workerUrl, token, chatId, blob, fileName, caption,
+        const { status, payload, rawText } = await xhrPostDocument({
+          workerUrl, token, chatId, blob, fileName: uploadName, caption,
           signal: controller.signal,
           onProgress: (loaded, total) => {
             const upPart = total > 0 ? Math.round((loaded / total) * bytes.byteLength * 0.5) : 0;
@@ -753,15 +799,15 @@
             emit();
           },
         });
-        if (status >= 200 && status < 300 && payload?.ok && payload.result?.document?.file_id) {
+        const uploaded = (status >= 200 && status < 300 && payload?.ok) ? extractTelegramFile(payload.result) : null;
+        if (uploaded) {
           activeBytes.delete(idx);
-          const doc = payload.result.document;
-          const size = Number(doc.file_size || bytes.byteLength);
+          const size = uploaded.file_size || bytes.byteLength;
           doneBytes += size;
           manifest[idx] = {
             chunk_index: idx,
-            telegram_file_id: String(doc.file_id),
-            telegram_message_id: Number(payload.result.message_id) || 0,
+            telegram_file_id: uploaded.file_id,
+            telegram_message_id: uploaded.message_id,
             chunk_size: size,
           };
           emit();
@@ -776,7 +822,7 @@
           await sleepMs(1000 * Math.pow(2, attempt), controller.signal);
           continue;
         }
-        throw new Error(payload?.error || payload?.description || 'Could not copy chunk to your Drive.');
+        throw new Error(formatUploadFailure(status, payload, rawText, 'Could not copy chunk to your Drive'));
       }
       throw new Error('Could not copy shared file after retries.');
     };

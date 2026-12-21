@@ -63,8 +63,8 @@ const THEME_KEY = 'tg-theme-pref';
 const IDB_NAME = 'telegram-cloud-cache-v1';
 const IDB_STORE = 'drives';
 
-// 19 MiB chunks (defined in transfers.js): safely under Telegram's 20 MB getFile limit.
-const CHUNK_SIZE = window.TGTransfers?.CHUNK_SIZE || (19 * 1024 * 1024);
+// 10 MiB chunks (defined in transfers.js): fast & timeout-safe, < 20 MB Telegram getFile limit.
+const CHUNK_SIZE = window.TGTransfers?.CHUNK_SIZE || (10 * 1024 * 1024);
 const PREVIEW_SOFT_MAX_BYTES = 300 * 1024 * 1024; // avoid buffering huge multi-GB files into preview RAM
 const INDEX_FILE_NAME = 'telegram-cloud-index.json';
 const INDEX_CAPTION_MARKER = 'Telegram Cloud index';
@@ -542,6 +542,7 @@ async function tgUploadDocument({ chatId, blob, fileName, caption, onProgress = 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const fd = new FormData();
     fd.append('chat_id', String(chatId));
+    fd.append('disable_content_type_detection', 'true');
     if (caption) fd.append('caption', caption);
     fd.append('document', blob, fileName);
 

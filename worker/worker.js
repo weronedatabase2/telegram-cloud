@@ -42,7 +42,7 @@ const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
 const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const VERIFY_NONCE_TTL_SECONDS = 600;
 const MAX_ALLOWED_USERS = 50;
@@ -1036,6 +1036,8 @@ async function handleBotProxy(request, method, search, corsHeaders) {
   const upstreamHeaders = new Headers();
   const contentType = request.headers.get('Content-Type');
   if (contentType) upstreamHeaders.set('Content-Type', contentType);
+  const contentLength = request.headers.get('Content-Length');
+  if (contentLength) upstreamHeaders.set('Content-Length', contentLength);
 
   const init = { method: request.method, headers: upstreamHeaders };
   if (request.method === 'POST' && request.body) {
