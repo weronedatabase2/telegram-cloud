@@ -1,0 +1,7 @@
+name = "telegram-cloud-proxy"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Restrict CORS to your GitHub Pages / custom domain(s), comma-separated.
+ALLOWED_ORIGINS = "https://weronedatabase2.github.io"

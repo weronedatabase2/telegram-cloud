@@ -1,4 +1,4 @@
-/* Telegram Cloud — simple Drive-style frontend */
+/* Telegram Cloud — Drive-style PWA powered by a stateless Cloudflare Worker proxy */
 const $ = (id) => document.getElementById(id);
 const els = {
   setupView: $('setup-view'), step1: $('setup-step-1'), step2: $('setup-step-2'),
@@ -27,7 +27,7 @@ const els = {
   promptLabel: $('prompt-label'), promptInput: $('prompt-input'), promptError: $('prompt-error'),
   btnPromptCancel: $('btn-prompt-cancel'), btnPromptConfirm: $('btn-prompt-confirm'),
   moveModal: $('move-modal'), moveForm: $('move-form'), moveDesc: $('move-desc'), moveOptions: $('move-options'),
-  btnMoveCancel: $('btn-move-cancel'),
+  btnMoveCancel: $('btn-move-cancel'), btnMoveConfirm: $('btn-move-confirm'),
   deleteModal: $('delete-modal'), deleteDesc: $('delete-desc'), btnDeleteCancel: $('btn-delete-cancel'), btnDeleteConfirm: $('btn-delete-confirm'),
   previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewImg: $('preview-img'),
   previewVideo: $('preview-video'), previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
@@ -38,33 +38,120 @@ const els = {
 const SESSION_KEY = 'telegram-cloud-session-v1';
 const VIEW_KEY = 'tg-view-mode-v2';
 const THEME_KEY = 'tg-theme-pref';
-// Telegram Bot API single-document limit; larger files use chunked uploads.
-// The backend imposes no logical file-size limit (limit_mb is null).
-const SINGLE_UPLOAD_LIMIT = 50 * 1024 * 1024;
+const IDB_NAME = 'telegram-cloud-cache-v1';
+const IDB_STORE = 'drives';
+
+// 16 MiB chunks: safely under Telegram's 20 MB getFile download limit and
+// 50 MB sendDocument upload limit, streamed directly through the Worker.
+const CHUNK_SIZE = 16 * 1024 * 1024;
+const INDEX_FILE_NAME = 'telegram-cloud-index.json';
+const INDEX_CAPTION_MARKER = 'Telegram Cloud index';
+const INDEX_FORMAT = 'telegram-cloud-index';
+const INDEX_VERSION = 1;
+const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
+const TOKEN_SEARCH_RE = /\d{5,16}:[A-Za-z0-9_-]{20,}/;
+
+const WORKER_URL = (() => {
+  try {
+    const cfg = window.TG_CONFIG || {};
+    const raw = typeof cfg.workerUrl === 'string' && cfg.workerUrl.trim()
+      ? cfg.workerUrl.trim()
+      : (typeof cfg.apiBase === 'string' ? cfg.apiBase.trim() : '');
+    return raw.replace(/\/+$/, '');
+  } catch (e) { return ''; }
+})();
+const WORKER_CONFIG_HINT = 'Worker URL is not configured. Deploy worker/worker.js on Cloudflare Workers and set workerUrl in public/config.js, then reload.';
 
 const state = {
-  token: '', bot: null, storageChatId: null, storageChatTitle: null,
-  files: [], explicitFolders: [], currentPath: '', mode: 'drive', query: '',
-  view: 'grid', limitMB: null, appActive: false,
+  token: '',
+  tokenHash: '',
+  bot: null,
+  storageChatId: null,
+  storageChatTitle: null,
+  indexMessageId: null,
+  indexFileId: null,
+  indexUpdatedAt: null,
+  files: [],
+  folderRecords: [], // [{ path, created_at }]
+  explicitFolders: [],
+  currentPath: '',
+  mode: 'drive',
+  query: '',
+  view: 'grid',
+  appActive: false,
 };
+
 let toastTimer = null;
 let menuItems = [];
 let promptAction = null;
 let moveAction = null;
-let moveTarget = '';
+let moveTarget = null;
 let deleteAction = null;
 let deferredInstallPrompt = null;
 
+/* ---------------- General helpers ---------------- */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const parentPath = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
 const baseName = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1); };
 const joinPath = (a, b) => (a ? `${a}/${b}` : b);
-const isUnder = (p, base) => p === base || p.startsWith(base + '/');
+const isUnder = (p, base) => !base || p === base || p.startsWith(base + '/');
 const extOf = (name) => (name.toLowerCase().split('.').pop() || '');
+const nowIso = () => new Date().toISOString();
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function makeId() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  return `f-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function computeTokenHash(token) {
+  if (globalThis.crypto?.subtle) {
+    const data = new TextEncoder().encode(token);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Fallback for non-secure HTTP contexts (e.g. LAN IP testing without HTTPS).
+  let h1 = 0xdeadbeef; let h2 = 0x41c6ce57;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function cleanPath(raw) {
+  if (raw === null || raw === undefined) return '';
+  const parts = [];
+  for (const rawSeg of String(raw).replace(/\\/g, '/').split('/')) {
+    const seg = rawSeg.trim();
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') return null;
+    parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+function cleanFileName(raw) {
+  if (raw === null || raw === undefined) return null;
+  const base = String(raw).replace(/\\/g, '/').split('/').pop() || '';
+  let out = '';
+  for (let i = 0; i < base.length; i++) {
+    const code = base.charCodeAt(i);
+    if (code >= 32 && code !== 127) out += base[i];
+  }
+  out = out.trim();
+  if (!out || out === '.' || out === '..' || out.length > 255) return null;
+  return out;
+}
+
 function validName(name) {
   const n = String(name || '').trim();
-  return n && n.length <= 120 && !/[\\/]/.test(n) && ![...n].some((c) => c.charCodeAt(0) < 32);
+  return Boolean(n && n.length <= 120 && !/[\\/"]/.test(n) && n !== '.' && n !== '..' && ![...n].some((c) => c.charCodeAt(0) < 32));
 }
+
 function formatSize(bytes) {
   if (bytes == null) return '—';
   if (bytes === 0) return '0 B';
@@ -73,9 +160,10 @@ function formatSize(bytes) {
   while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
   return `${size >= 10 || i === 0 ? Math.round(size) : size.toFixed(1)} ${units[i]}`;
 }
+
 function formatDate(iso) {
   if (!iso) return '—';
-  const d = new Date(iso); if (Number.isNaN(d)) return '—';
+  const d = new Date(iso); if (Number.isNaN(d.getTime())) return '—';
   const now = new Date(); const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
   const days = Math.round((start(now) - start(d)) / 86400000);
   const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -83,6 +171,7 @@ function formatDate(iso) {
   if (days === 1) return `Yesterday ${time}`;
   return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}), hour: 'numeric', minute: '2-digit' });
 }
+
 const folderSVG = (cls = 'size-9') => `<svg class="${cls} shrink-0" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h4l2 2.2H19A1.5 1.5 0 0 1 20.5 7.7v9.8a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 17.5v-12Z" fill="#f9ab00"/><path d="M3 9.2h18v8.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V9.2Z" fill="#fbbc04"/></svg>`;
 const EXT = {
   image: ['jpg','jpeg','png','gif','webp','bmp','svg','avif','ico'],
@@ -163,198 +252,820 @@ function setBusy(btn, busy, busyText = 'Working…') {
   else { if (btn.dataset.label) btn.textContent = btn.dataset.label; btn.disabled = false; }
 }
 
-/* ---------------- Session & API ---------------- */
-// Backend selection:
-//   - apiBase empty  -> same-origin Flask backend (server.py)
-//   - apiBase set    -> Google Apps Script Web App (apps-script/Code.gs)
-const API_BASE = (() => {
-  try {
-    const cfg = window.TG_CONFIG || {};
-    const raw = typeof cfg.apiBase === 'string' ? cfg.apiBase.trim() : '';
-    return raw.replace(/\/+$/, '');
-  } catch (e) { return ''; }
-})();
-const IS_GAS = !!API_BASE;
-const IS_STATIC_HOST = !IS_GAS && (location.protocol === 'file:' || /\.github\.io$/i.test(location.hostname));
-const STATIC_CONFIG_HINT = 'This frontend is hosted statically. Set apiBase in public/config.js to your Google Apps Script Web App URL (ending in /exec), then reload.';
-const CHUNK_SIZE = 1024 * 1024; // 1 MiB per chunk; smaller requests reduce backend POST size errors
-
+/* ---------------- Session & IndexedDB cache ---------------- */
 function saveSession() {
-  try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ token: state.token, bot: state.bot, storageChatId: state.storageChatId, storageChatTitle: state.storageChatTitle })); } catch (e) {}
-}
-function loadSession() { try { const r = sessionStorage.getItem(SESSION_KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
-function clearSession() { try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {} }
-async function apiJson(res) { try { return await res.json(); } catch (e) { return { ok: false, error: 'Something went wrong. Please try again.' }; } }
-function authBody(extra = {}) { return { token: state.token, ...extra }; }
-function jsonBody(method, payload) {
-  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
-}
-async function flaskJson(path, options = {}) {
-  const headers = { 'X-Bot-Token': state.token, ...(options.headers || {}) };
-  let res;
-  try { res = await fetch(path, { ...options, headers }); }
-  catch (e) { return { ok: false, error: 'Network problem. Please try again.' }; }
-  return apiJson(res);
-}
-async function gasCall(action, params = {}, tokenOverride = null) {
-  const token = tokenOverride !== null ? tokenOverride : state.token;
-  let res;
   try {
-    // Body is a plain string with no custom headers on purpose: this avoids a
-    // CORS preflight, which Apps Script web apps cannot answer.
-    res = await fetch(API_BASE, {
-      method: 'POST',
-      body: JSON.stringify({ action, token, ...params }),
-      redirect: 'follow',
-    });
-  } catch (e) {
-    return { ok: false, error: 'Could not reach the backend. Check your connection and the Apps Script URL.' };
-  }
-  const text = await res.text();
-  try {
-    const json = JSON.parse(text);
-    if (json && typeof json === 'object') return json;
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+      token: state.token,
+      bot: state.bot,
+      storageChatId: state.storageChatId,
+      storageChatTitle: state.storageChatTitle,
+    }));
   } catch (e) {}
-  // Apps Script occasionally returns an HTML error page (transient Google-side
-  // issues, quota hiccups, or script timeouts). Surface it as a retryable
-  // failure so upload loops can retry instead of aborting the whole upload.
+}
+function loadSession() {
+  try { const r = sessionStorage.getItem(SESSION_KEY); return r ? JSON.parse(r) : null; }
+  catch (e) { return null; }
+}
+function clearSession() {
+  try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+}
+
+let idbPromise = null;
+function openCacheDb() {
+  if (idbPromise) return idbPromise;
+  if (!('indexedDB' in globalThis)) return Promise.resolve(null);
+  idbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'tokenHash' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+  return idbPromise;
+}
+
+async function readDriveCache(hash) {
+  if (!hash) return null;
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(hash);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+
+async function writeDriveCache() {
+  if (!state.tokenHash) return;
+  const db = await openCacheDb();
+  if (!db) return;
+  const record = {
+    tokenHash: state.tokenHash,
+    botUsername: state.bot?.username || null,
+    storageChatId: state.storageChatId ? String(state.storageChatId) : '',
+    storageChatTitle: state.storageChatTitle || null,
+    indexMessageId: state.indexMessageId ? String(state.indexMessageId) : null,
+    indexFileId: state.indexFileId || null,
+    indexUpdatedAt: state.indexUpdatedAt || null,
+    files: state.files,
+    folders: state.folderRecords,
+  };
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (e) { resolve(false); }
+  });
+}
+
+function setFolderRecords(records) {
+  const seen = new Set();
+  const clean = [];
+  for (const item of records || []) {
+    const p = cleanPath(typeof item === 'string' ? item : item?.path);
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    clean.push({ path: p, created_at: (typeof item === 'object' && item?.created_at) || nowIso() });
+  }
+  clean.sort((a, b) => a.path.localeCompare(b.path));
+  state.folderRecords = clean;
+  state.explicitFolders = clean.map((f) => f.path);
+}
+
+function ensureFolderLocal(path) {
+  const p = cleanPath(path);
+  if (!p) return;
+  if (!state.folderRecords.some((f) => f.path === p)) {
+    state.folderRecords.push({ path: p, created_at: nowIso() });
+    state.folderRecords.sort((a, b) => a.path.localeCompare(b.path));
+    state.explicitFolders = state.folderRecords.map((f) => f.path);
+  }
+}
+
+/* ---------------- Telegram API over Cloudflare Worker ---------------- */
+function friendlyTelegramError(status, description, token) {
+  const desc = String(description || '').toLowerCase();
+  if (status === 401 || status === 404 || desc.includes('unauthorized') || desc.includes('not found')) {
+    return 'Invalid bot token. Telegram rejected it — make sure you copied the full, current token from @BotFather (/mybots shows it; revoked tokens stop working).';
+  }
+  if (status === 429 || desc.includes('too many')) {
+    return 'Telegram rate limit reached. Wait a moment and try again.';
+  }
+  if (description) {
+    const safe = token ? String(description).split(token).join('***') : String(description);
+    return `Telegram error: ${safe}`;
+  }
+  return 'Could not reach Telegram via the Worker. Check your connection and workerUrl in public/config.js.';
+}
+
+async function tgCall(method, { params = null, jsonBody = null, tokenOverride = null, maxAttempts = 4 } = {}) {
+  if (!WORKER_URL) return { ok: false, error: WORKER_CONFIG_HINT };
+  const token = tokenOverride !== null ? tokenOverride : state.token;
+  let url = `${WORKER_URL}/bot/${encodeURIComponent(method)}`;
+  const usePost = jsonBody !== null;
+  if (params && !usePost) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null) qs.set(k, String(v));
+    }
+    const q = qs.toString();
+    if (q) url += `?${q}`;
+  }
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let res;
+    try {
+      const headers = { 'X-Bot-Token': token };
+      const init = { method: usePost ? 'POST' : 'GET', headers };
+      if (usePost) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(jsonBody);
+      }
+      res = await fetch(url, init);
+    } catch (e) {
+      if (attempt < maxAttempts - 1) {
+        await sleepMs(1000 * Math.pow(2, attempt));
+        continue;
+      }
+      return { ok: false, error: friendlyTelegramError(0, null, token) };
+    }
+
+    let payload = {};
+    try { payload = await res.json(); } catch (e) {}
+
+    if (res.ok && payload && payload.ok) return payload;
+
+    if (res.status === 429 && attempt < maxAttempts - 1) {
+      const retryAfter = Number(payload?.parameters?.retry_after) || 1;
+      await sleepMs(Math.min(Math.max(retryAfter, 1), 30) * 1000);
+      continue;
+    }
+    if (res.status >= 500 && attempt < maxAttempts - 1) {
+      await sleepMs(1000 * Math.pow(2, attempt));
+      continue;
+    }
+
+    return {
+      ok: false,
+      status: res.status,
+      error: payload?.error || friendlyTelegramError(res.status, payload?.description, token),
+    };
+  }
+  return { ok: false, error: friendlyTelegramError(429, null, token) };
+}
+
+function xhrSendDocument(formData, token, onProgress) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${WORKER_URL}/bot/sendDocument`);
+    xhr.setRequestHeader('X-Bot-Token', token);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+    };
+    xhr.onload = () => {
+      let payload = {};
+      try { payload = JSON.parse(xhr.responseText); } catch (e) {}
+      resolve({ status: xhr.status, payload });
+    };
+    xhr.onerror = () => resolve({ status: 0, payload: {} });
+    xhr.ontimeout = () => resolve({ status: 0, payload: {} });
+    xhr.send(formData);
+  });
+}
+
+async function tgUploadDocument({ chatId, blob, fileName, caption, onProgress = null, tokenOverride = null, maxAttempts = 4 }) {
+  if (!WORKER_URL) return { ok: false, error: WORKER_CONFIG_HINT };
+  const token = tokenOverride !== null ? tokenOverride : state.token;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const fd = new FormData();
+    fd.append('chat_id', String(chatId));
+    if (caption) fd.append('caption', caption);
+    fd.append('document', blob, fileName);
+
+    const { status, payload } = await xhrSendDocument(fd, token, onProgress);
+    if (status >= 200 && status < 300 && payload && payload.ok) {
+      return payload;
+    }
+    if (status === 429 && attempt < maxAttempts - 1) {
+      const retryAfter = Number(payload?.parameters?.retry_after) || 1;
+      await sleepMs(Math.min(Math.max(retryAfter, 1), 30) * 1000);
+      continue;
+    }
+    if ((status === 0 || status >= 500) && attempt < maxAttempts - 1) {
+      await sleepMs(1000 * Math.pow(2, attempt));
+      continue;
+    }
+    return {
+      ok: false,
+      status,
+      error: payload?.error || friendlyTelegramError(status, payload?.description, token),
+    };
+  }
+  return { ok: false, error: friendlyTelegramError(429, null, token) };
+}
+
+async function tgDownloadBytes(tgFileId, { maxAttempts = 4 } = {}) {
+  const info = await tgCall('getFile', { params: { file_id: tgFileId } });
+  if (!info.ok) {
+    return { ok: false, error: info.error || 'Could not resolve file on Telegram.' };
+  }
+  const filePath = info.result?.file_path;
+  if (!filePath) return { ok: false, error: 'Telegram did not return a file path.' };
+
+  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
+  const url = `${WORKER_URL}/file/${encodedPath}`;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        headers: { 'X-Bot-Token': state.token },
+      });
+    } catch (e) {
+      if (attempt < maxAttempts - 1) {
+        await sleepMs(1000 * Math.pow(2, attempt));
+        continue;
+      }
+      return { ok: false, error: 'Network problem while downloading from Telegram.' };
+    }
+
+    if (res.ok) {
+      try {
+        return { ok: true, buffer: await res.arrayBuffer() };
+      } catch (e) {
+        if (attempt < maxAttempts - 1) {
+          await sleepMs(1000 * Math.pow(2, attempt));
+          continue;
+        }
+        return { ok: false, error: 'Download stream interrupted. Please try again.' };
+      }
+    }
+
+    if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts - 1) {
+      await sleepMs(1000 * Math.pow(2, attempt));
+      continue;
+    }
+    let errMsg = 'Could not download file from Telegram.';
+    try { const j = await res.json(); if (j?.error) errMsg = j.error; } catch (e) {}
+    return { ok: false, error: errMsg };
+  }
+  return { ok: false, error: 'Could not download file from Telegram.' };
+}
+
+/* ---------------- Pinned Telegram Index (metadata sync & restore) ---------------- */
+function normalizeIndexPayload(payload, fallbackChatId) {
+  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+  const rawFolders = Array.isArray(payload.folders) ? payload.folders : [];
+
+  const files = [];
+  const seenIds = new Set();
+  for (const item of rawFiles) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    const fileName = cleanFileName(item.file_name);
+    const folderPath = cleanPath(item.folder_path || '');
+    if (!id || !fileName || folderPath === null || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    let manifest = Array.isArray(item.chunk_manifest)
+      ? item.chunk_manifest
+          .filter((m) => m && typeof m === 'object' && m.telegram_file_id)
+          .map((m) => ({
+            chunk_index: Number(m.chunk_index) || 0,
+            telegram_file_id: String(m.telegram_file_id),
+            telegram_message_id: Number(m.telegram_message_id) || 0,
+            chunk_size: Number(m.chunk_size) || 0,
+          }))
+          .sort((a, b) => a.chunk_index - b.chunk_index)
+      : null;
+    if (manifest && !manifest.length) manifest = null;
+
+    files.push({
+      id,
+      file_name: fileName,
+      folder_path: folderPath,
+      file_id: String(item.file_id || ''),
+      file_size: Number(item.file_size) || 0,
+      mime_type: String(item.mime_type || 'application/octet-stream'),
+      message_id: Number(item.message_id) || 0,
+      chat_id: String(item.chat_id || payload.storage_chat_id || fallbackChatId || ''),
+      uploaded_at: String(item.uploaded_at || nowIso()),
+      chunk_count: manifest ? manifest.length : (Number(item.chunk_count) || 0),
+      chunk_manifest: manifest,
+    });
+  }
+
+  const folders = [];
+  const seenPaths = new Set();
+  for (const item of rawFolders) {
+    const p = cleanPath(typeof item === 'object' && item !== null ? item.path : item);
+    if (!p || seenPaths.has(p)) continue;
+    seenPaths.add(p);
+    folders.push({
+      path: p,
+      created_at: String((typeof item === 'object' && item?.created_at) || nowIso()),
+    });
+  }
+  folders.sort((a, b) => a.path.localeCompare(b.path));
+
+  return { files, folders };
+}
+
+function buildIndexPayload() {
+  const files = [...state.files]
+    .sort((a, b) => String(a.uploaded_at || '').localeCompare(String(b.uploaded_at || '')))
+    .map((f) => ({
+      id: f.id,
+      file_name: f.file_name,
+      folder_path: f.folder_path || '',
+      file_id: f.file_id || '',
+      file_size: Number(f.file_size) || 0,
+      mime_type: f.mime_type || 'application/octet-stream',
+      message_id: Number(f.message_id) || 0,
+      chat_id: String(f.chat_id || state.storageChatId || ''),
+      uploaded_at: f.uploaded_at || '',
+      chunk_count: Number(f.chunk_count) || 0,
+      chunk_manifest: Array.isArray(f.chunk_manifest) && f.chunk_manifest.length ? f.chunk_manifest : null,
+    }));
+
   return {
-    ok: false,
-    retryable: true,
-    error: 'Unexpected response from the backend (non-JSON response). Please try again.',
+    format: INDEX_FORMAT,
+    version: INDEX_VERSION,
+    bot_username: state.bot?.username || null,
+    chat_title: state.storageChatTitle || null,
+    storage_chat_id: String(state.storageChatId || ''),
+    updated_at: nowIso(),
+    files,
+    folders: state.folderRecords.map((f) => ({ path: f.path, created_at: f.created_at || '' })),
   };
 }
 
-async function backendValidate(token) {
-  if (IS_GAS) return gasCall('bot.validate', {}, token);
+let syncInFlight = null;
+let syncPending = false;
+
+async function syncIndexNow() {
+  const targetChat = String(state.storageChatId || '').trim();
+  if (!targetChat || !state.token) return { ok: false, error: 'No storage chat selected.' };
+
+  const payload = buildIndexPayload();
+  const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+  const sent = await tgUploadDocument({
+    chatId: targetChat,
+    blob,
+    fileName: INDEX_FILE_NAME,
+    caption: INDEX_CAPTION_MARKER,
+  });
+  if (!sent.ok) return { ok: false, error: sent.error || 'Could not publish index to Telegram.' };
+
+  const messageId = sent.result?.message_id;
+  const fileId = sent.result?.document?.file_id;
+  if (!messageId || !fileId) {
+    return { ok: false, error: 'Telegram returned an incomplete index message.' };
+  }
+
+  const pin = await tgCall('pinChatMessage', {
+    jsonBody: {
+      chat_id: targetChat,
+      message_id: messageId,
+      disable_notification: true,
+    },
+  });
+  if (!pin.ok) {
+    // Remove unpinned copy so the chat isn't cluttered.
+    tgCall('deleteMessage', { jsonBody: { chat_id: targetChat, message_id: messageId }, maxAttempts: 1 }).catch(() => {});
+    return { ok: false, error: pin.error || 'Could not pin the index message in this chat.' };
+  }
+
+  const oldMessageId = state.indexMessageId;
+  state.indexMessageId = String(messageId);
+  state.indexFileId = String(fileId);
+  state.indexUpdatedAt = payload.updated_at;
+  await writeDriveCache();
+
+  if (oldMessageId && String(oldMessageId) !== String(messageId)) {
+    tgCall('deleteMessage', {
+      jsonBody: { chat_id: targetChat, message_id: Number(oldMessageId) || oldMessageId },
+      maxAttempts: 1,
+    }).catch(() => {});
+  }
+
+  return { ok: true, message_id: messageId, file_id: fileId, updated_at: payload.updated_at };
+}
+
+function syncIndex() {
+  if (syncInFlight) {
+    syncPending = true;
+    return syncInFlight;
+  }
+  syncInFlight = (async () => {
+    let lastRes = { ok: true };
+    do {
+      syncPending = false;
+      lastRes = await syncIndexNow();
+    } while (syncPending);
+    return lastRes;
+  })().finally(() => {
+    syncInFlight = null;
+  });
+  return syncInFlight;
+}
+
+async function syncIndexBestEffort() {
+  await writeDriveCache();
   try {
-    const res = await fetch('/api/bot/validate', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Bot-Token': token },
-      body: JSON.stringify({ token }),
-    });
-    return apiJson(res);
-  } catch (e) { return { ok: false, error: 'Network problem. Please try again.' }; }
-}
-async function backendChats() {
-  if (IS_GAS) return gasCall('bot.chats');
-  return flaskJson('/api/bot/chats', jsonBody('POST', authBody()));
-}
-async function backendSelectChat(chatId, chatTitle) {
-  if (IS_GAS) return gasCall('bot.select-chat', { chat_id: String(chatId), chat_title: chatTitle });
-  return flaskJson('/api/bot/select-chat', jsonBody('POST', authBody({ chat_id: chatId, chat_title: chatTitle })));
-}
-async function backendConfig() {
-  if (IS_GAS) return gasCall('bot.config');
-  return flaskJson('/api/bot/config');
-}
-async function backendFiles() {
-  if (IS_GAS) return gasCall('files.list');
-  return flaskJson('/api/files');
-}
-async function backendFolders() {
-  if (IS_GAS) return gasCall('folders.list');
-  return flaskJson('/api/folders');
-}
-async function backendCreateFolder(path) {
-  if (IS_GAS) return gasCall('folders.create', { path });
-  return flaskJson('/api/folders', jsonBody('POST', authBody({ path })));
-}
-async function backendRenameFolder(oldPath, newPath) {
-  if (IS_GAS) return gasCall('folders.rename', { old_path: oldPath, new_path: newPath });
-  return flaskJson('/api/folders/rename', jsonBody('POST', authBody({ old_path: oldPath, new_path: newPath })));
-}
-async function backendMoveFile(id, folderPath) {
-  if (IS_GAS) return gasCall('files.move', { id, folder_path: folderPath });
-  return flaskJson('/api/files/move', jsonBody('POST', authBody({ id, folder_path: folderPath })));
-}
-async function backendRenameFile(id, newName) {
-  if (IS_GAS) return gasCall('files.rename', { id, file_name: newName });
-  return flaskJson('/api/files/rename', jsonBody('POST', authBody({ id, file_name: newName })));
-}
-async function backendDeleteFolder(path) {
-  if (IS_GAS) return gasCall('folders.delete', { path, recursive: true });
-  const qs = new URLSearchParams({ path, recursive: 'true' });
-  return flaskJson(`/api/folders?${qs}`, { method: 'DELETE' });
-}
-async function backendDeleteFile(id) {
-  if (IS_GAS) return gasCall('files.delete', { id });
-  return flaskJson(`/api/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
-}
-async function backendRestore(chatId = null) {
-  const extra = chatId ? { chat_id: String(chatId) } : {};
-  if (IS_GAS) return gasCall('bot.restore', extra);
-  return flaskJson('/api/restore', jsonBody('POST', authBody(extra)));
-}
-
-function b64ToBytes(b64) {
-  const bin = atob(String(b64 || '').replace(/\s+/g, ''));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
-async function backendFileBlob(file, inline = false) {
-  if (!IS_GAS) {
-    let res;
-    try {
-      res = await fetch(`/api/download/${encodeURIComponent(file.id)}${inline ? '?inline=1' : ''}`, {
-        headers: { 'X-Bot-Token': state.token },
-      });
-    } catch (e) { throw new Error('Network problem. Please try again.'); }
+    const res = await syncIndex();
     if (!res.ok) {
-      let msg = 'Could not download the file.';
-      try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) {}
-      throw new Error(msg);
+      toast(`Saved locally, but Telegram index pin failed: ${res.error}`, 6000);
     }
-    return res.blob();
+    return res;
+  } catch (e) {
+    return { ok: false, error: 'Index sync failed.' };
   }
-  const parts = [];
-  const chunkCount = Number(file.chunk_count || 0);
-  if (chunkCount > 0) {
-    for (let i = 0; i < chunkCount; i++) {
-      const json = await gasCall('files.download', { id: file.id, part: i });
-      if (!json.ok) throw new Error(json.error || 'Could not download the file.');
-      parts.push(b64ToBytes(json.data));
-    }
-  } else {
-    const json = await gasCall('files.download', { id: file.id });
-    if (!json.ok) throw new Error(json.error || 'Could not download the file.');
-    parts.push(b64ToBytes(json.data));
-  }
-  return new Blob(parts, { type: file.mime_type || 'application/octet-stream' });
 }
 
-async function fetchFiles() {
-  const json = await backendFiles();
-  if (!json.ok) throw new Error(json.error || 'Could not load your files.');
-  state.files = (json.files || []).map((f) => ({ ...f, folder_path: f.folder_path || '' }));
-  state.limitMB = (typeof json.limit_mb === 'number' && json.limit_mb > 0) ? json.limit_mb : null;
+function extractPinnedIndexDoc(chatInfo) {
+  const pinned = chatInfo?.pinned_message || null;
+  const doc = pinned?.document || null;
+  const caption = pinned?.caption || '';
+  if (!doc?.file_id || (doc.file_name !== INDEX_FILE_NAME && caption !== INDEX_CAPTION_MARKER)) {
+    return null;
+  }
+  return {
+    messageId: pinned.message_id ? String(pinned.message_id) : null,
+    fileId: String(doc.file_id),
+  };
 }
-async function fetchFolders() {
-  const json = await backendFolders();
-  if (!json.ok) throw new Error(json.error || 'Could not load folders.');
-  state.explicitFolders = (json.folders || []).map((f) => f.path);
+
+async function fetchPinnedIndex(chatId) {
+  const chat = await tgCall('getChat', { params: { chat_id: String(chatId) } });
+  if (!chat.ok) return { ok: false, error: chat.error || 'Could not access chat.' };
+  const chatInfo = chat.result || {};
+  const pinned = extractPinnedIndexDoc(chatInfo);
+  if (!pinned) {
+    return {
+      ok: false,
+      not_found: true,
+      chatInfo,
+      error: 'No Telegram Cloud index is pinned in this chat yet. Upload a file first, or make sure the bot can pin messages in this chat.',
+    };
+  }
+
+  const dl = await tgDownloadBytes(pinned.fileId);
+  if (!dl.ok) return { ok: false, error: dl.error || 'Could not download the pinned index from Telegram.' };
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(dl.buffer));
+  } catch (e) {
+    return { ok: false, error: 'The pinned index on Telegram is not valid JSON.' };
+  }
+  if (!payload || typeof payload !== 'object' || payload.format !== INDEX_FORMAT) {
+    return { ok: false, error: 'The pinned message is not a Telegram Cloud index.' };
+  }
+  const version = parseInt(payload.version, 10) || 0;
+  if (version < 1 || version > INDEX_VERSION) {
+    return { ok: false, error: 'The pinned index has an unsupported version.' };
+  }
+  const idxChat = String(payload.storage_chat_id || '').trim();
+  if (idxChat && idxChat !== String(chatId)) {
+    return { ok: false, error: 'The pinned index belongs to a different chat.' };
+  }
+
+  return {
+    ok: true,
+    index: payload,
+    chatInfo,
+    pinnedMessageId: pinned.messageId,
+    tgFileId: pinned.fileId,
+  };
 }
-async function loadData() {
+
+async function restoreFromTelegram(chatId) {
+  const found = await fetchPinnedIndex(chatId);
+  if (!found.ok) return found;
+
+  const { files, folders } = normalizeIndexPayload(found.index, chatId);
+  const chatTitle = found.index.chat_title || found.chatInfo?.title || found.chatInfo?.first_name || state.storageChatTitle;
+
+  state.files = files;
+  setFolderRecords(folders);
+  state.storageChatId = String(chatId);
+  state.storageChatTitle = chatTitle || state.storageChatTitle;
+  state.indexMessageId = found.pinnedMessageId;
+  state.indexFileId = found.tgFileId;
+  state.indexUpdatedAt = found.index.updated_at || nowIso();
+
+  saveSession();
+  await writeDriveCache();
+
+  return {
+    ok: true,
+    restored: { files: files.length, folders: folders.length, updated_at: state.indexUpdatedAt },
+    chat_title: state.storageChatTitle,
+  };
+}
+
+/* ---------------- High-level Drive operations ---------------- */
+async function backendValidate(token) {
+  const res = await tgCall('getMe', { tokenOverride: token });
+  if (!res.ok) return { ok: false, error: res.error || 'Invalid token.' };
+  const bot = res.result || {};
+  return {
+    ok: true,
+    bot: {
+      id: bot.id,
+      username: bot.username,
+      first_name: bot.first_name,
+      can_join_groups: bot.can_join_groups,
+      can_read_all_group_messages: bot.can_read_all_group_messages,
+    },
+  };
+}
+
+async function backendChats() {
+  const res = await tgCall('getUpdates', { params: { limit: 100, timeout: 0 } });
+  if (!res.ok) return { ok: false, error: res.error || 'Failed to fetch chats.' };
+  const seen = new Set();
+  const chats = [];
+  for (const update of res.result || []) {
+    const msg = update.message || update.edited_message || update.channel_post;
+    const chat = msg?.chat;
+    if (!chat) continue;
+    const cid = String(chat.id);
+    if (seen.has(cid)) continue;
+    seen.add(cid);
+    chats.push({
+      id: cid,
+      type: chat.type,
+      title: chat.title || chat.first_name || 'Unknown',
+      username: chat.username || null,
+    });
+  }
+  return { ok: true, chats };
+}
+
+async function backendSelectChat(chatId, chatTitle) {
+  const cid = String(chatId);
+  const cached = await readDriveCache(state.tokenHash);
+  const sameChat = cached && String(cached.storageChatId) === cid;
+
+  state.storageChatId = cid;
+  state.storageChatTitle = chatTitle || (sameChat ? cached.storageChatTitle : '') || '';
+  if (sameChat) {
+    state.files = Array.isArray(cached.files) ? cached.files : [];
+    setFolderRecords(cached.folders || []);
+    state.indexMessageId = cached.indexMessageId || null;
+    state.indexFileId = cached.indexFileId || null;
+    state.indexUpdatedAt = cached.indexUpdatedAt || null;
+  } else {
+    state.files = [];
+    setFolderRecords([]);
+    state.indexMessageId = null;
+    state.indexFileId = null;
+    state.indexUpdatedAt = null;
+  }
+
+  const res = await restoreFromTelegram(cid);
+  if (res.ok) {
+    return {
+      ok: true,
+      chat_title: res.chat_title || state.storageChatTitle,
+      restored: res.restored,
+      restore_error: null,
+    };
+  }
+  if (res.not_found) {
+    // First time this chat is used: publish initial index (best-effort).
+    await writeDriveCache();
+    syncIndex().catch(() => {});
+    return {
+      ok: true,
+      chat_title: state.storageChatTitle,
+      restored: null,
+      restore_error: null,
+    };
+  }
+  await writeDriveCache();
+  return {
+    ok: true,
+    chat_title: state.storageChatTitle,
+    restored: null,
+    restore_error: res.error || null,
+  };
+}
+
+async function loadData({ forceRemote = false } = {}) {
   els.loading.hidden = false; els.content.hidden = true;
-  try { await Promise.all([fetchFiles(), fetchFolders()]); }
-  catch (e) { toast(e.message); }
+  try {
+    if (state.storageChatId) {
+      const chat = await tgCall('getChat', { params: { chat_id: String(state.storageChatId) } });
+      if (chat.ok) {
+        const pinned = extractPinnedIndexDoc(chat.result || {});
+        if (pinned && (forceRemote || pinned.messageId !== state.indexMessageId)) {
+          const res = await restoreFromTelegram(state.storageChatId);
+          if (!res.ok) toast(res.error || 'Could not refresh from Telegram.');
+        } else if (!pinned && (state.files.length || state.folderRecords.length)) {
+          // Local metadata exists but no index is pinned yet.
+          syncIndex().catch(() => {});
+        }
+      } else if (forceRemote) {
+        toast(chat.error || 'Could not reach Telegram.');
+      }
+    }
+  } catch (e) {
+    toast(e.message || 'Could not load your files.');
+  }
   els.loading.hidden = true; els.content.hidden = false;
   renderAll();
 }
+
+async function deleteTelegramMessages(file) {
+  const chatId = file.chat_id || state.storageChatId;
+  if (!chatId) return;
+  if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
+    for (const m of [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))) {
+      if (m.telegram_message_id) {
+        await tgCall('deleteMessage', {
+          jsonBody: { chat_id: chatId, message_id: m.telegram_message_id },
+          maxAttempts: 2,
+        }).catch(() => {});
+      }
+    }
+  } else if (file.message_id) {
+    await tgCall('deleteMessage', {
+      jsonBody: { chat_id: chatId, message_id: file.message_id },
+      maxAttempts: 2,
+    }).catch(() => {});
+  }
+}
+
+async function backendCreateFolder(path) {
+  const cleaned = cleanPath(path);
+  if (!cleaned) return { ok: false, error: 'Folder path is required.' };
+  ensureFolderLocal(cleaned);
+  await syncIndexBestEffort();
+  return { ok: true, folder: { path: cleaned } };
+}
+
+async function backendRenameFolder(oldPath, newPath) {
+  const oldP = cleanPath(oldPath);
+  const newP = cleanPath(newPath);
+  if (!oldP || !newP) return { ok: false, error: 'Invalid folder path.' };
+  if (oldP === newP) return { ok: false, error: 'New name is the same as the old name.' };
+  if (isUnder(newP, oldP)) return { ok: false, error: 'A folder cannot be moved into itself.' };
+
+  const destConflict = state.folderRecords.some((f) => isUnder(f.path, newP)) ||
+    state.files.some((f) => f.folder_path && isUnder(f.folder_path, newP));
+  if (destConflict) return { ok: false, error: 'A folder with that name already exists there.' };
+
+  const rewrite = (p) => newP + p.slice(oldP.length);
+  for (const f of state.files) {
+    if (f.folder_path && isUnder(f.folder_path, oldP)) {
+      f.folder_path = rewrite(f.folder_path);
+    }
+  }
+  const updatedFolders = state.folderRecords.map((f) => (
+    isUnder(f.path, oldP) ? { ...f, path: rewrite(f.path) } : f
+  ));
+  if (!updatedFolders.some((f) => f.path === newP)) {
+    updatedFolders.push({ path: newP, created_at: nowIso() });
+  }
+  setFolderRecords(updatedFolders);
+  await syncIndexBestEffort();
+  return { ok: true, old_path: oldP, new_path: newP };
+}
+
+async function backendMoveFile(id, folderPath) {
+  const target = cleanPath(folderPath || '');
+  if (target === null) return { ok: false, error: 'Invalid folder path.' };
+  const file = state.files.find((f) => f.id === id);
+  if (!file) return { ok: false, error: 'File not found.' };
+  if (target) ensureFolderLocal(target);
+  file.folder_path = target;
+  await syncIndexBestEffort();
+  return { ok: true, id, folder_path: target };
+}
+
+async function backendRenameFile(id, newName) {
+  const cleaned = cleanFileName(newName);
+  if (!cleaned) return { ok: false, error: 'Invalid file name.' };
+  const file = state.files.find((f) => f.id === id);
+  if (!file) return { ok: false, error: 'File not found.' };
+  file.file_name = cleaned;
+
+  // Best-effort caption sync (skip spamming Telegram on very large chunked files).
+  const chatId = file.chat_id || state.storageChatId;
+  if (chatId) {
+    if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
+      if (file.chunk_manifest.length <= 5) {
+        const total = file.chunk_manifest.length;
+        for (const m of file.chunk_manifest) {
+          if (m.telegram_message_id) {
+            await tgCall('editMessageCaption', {
+              jsonBody: {
+                chat_id: chatId,
+                message_id: m.telegram_message_id,
+                caption: total > 1 ? `${cleaned} part ${(m.chunk_index || 0) + 1}/${total}` : cleaned,
+              },
+              maxAttempts: 1,
+            }).catch(() => {});
+          }
+        }
+      }
+    } else if (file.message_id) {
+      await tgCall('editMessageCaption', {
+        jsonBody: { chat_id: chatId, message_id: file.message_id, caption: cleaned },
+        maxAttempts: 1,
+      }).catch(() => {});
+    }
+  }
+
+  await syncIndexBestEffort();
+  return { ok: true, id, file_name: cleaned };
+}
+
+async function backendDeleteFile(id) {
+  const idx = state.files.findIndex((f) => f.id === id);
+  if (idx < 0) return { ok: false, error: 'File not found.' };
+  const [file] = state.files.splice(idx, 1);
+  await deleteTelegramMessages(file);
+  await syncIndexBestEffort();
+  return { ok: true };
+}
+
+async function backendDeleteFolder(path) {
+  const p = cleanPath(path);
+  if (!p) return { ok: false, error: 'Invalid folder path.' };
+  const filesUnder = state.files.filter((f) => f.folder_path && isUnder(f.folder_path, p));
+  for (const f of filesUnder) {
+    await deleteTelegramMessages(f);
+  }
+  const removedIds = new Set(filesUnder.map((f) => f.id));
+  state.files = state.files.filter((f) => !removedIds.has(f.id));
+  setFolderRecords(state.folderRecords.filter((f) => !isUnder(f.path, p)));
+  await syncIndexBestEffort();
+  return { ok: true };
+}
+
+async function backendFileBlob(file, { onProgress = null } = {}) {
+  const manifest = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length
+    ? [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))
+    : null;
+
+  if (manifest) {
+    const parts = [];
+    for (let i = 0; i < manifest.length; i++) {
+      if (onProgress) onProgress(i, manifest.length);
+      const res = await tgDownloadBytes(manifest[i].telegram_file_id);
+      if (!res.ok) throw new Error(res.error || 'Could not download the file.');
+      parts.push(res.buffer);
+    }
+    if (onProgress) onProgress(manifest.length, manifest.length);
+    return new Blob(parts, { type: file.mime_type || 'application/octet-stream' });
+  }
+
+  if (!file.file_id) throw new Error('File metadata is missing its Telegram file ID.');
+  const res = await tgDownloadBytes(file.file_id);
+  if (!res.ok) throw new Error(res.error || 'Could not download the file.');
+  return new Blob([res.buffer], { type: file.mime_type || 'application/octet-stream' });
+}
+
 async function downloadFile(file) {
+  const isChunked = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length > 1;
   try {
-    const blob = await backendFileBlob(file);
+    if (isChunked) toast(`Downloading ${file.file_name} (0/${file.chunk_manifest.length})…`, 60000);
+    const blob = await backendFileBlob(file, {
+      onProgress: isChunked
+        ? (done, total) => toast(done < total ? `Downloading ${file.file_name} (${done + 1}/${total})…` : `Downloaded ${file.file_name}`, done < total ? 60000 : 2500)
+        : null,
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = file.file_name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-  } catch (e) { toast(e.message || 'Could not download the file.'); }
+  } catch (e) {
+    toast(e.message || 'Could not download the file.', 6000);
+  }
 }
 
 /* ---------------- Setup ---------------- */
 function extractToken(raw) {
   const text = String(raw || '').trim();
-  const m = text.match(/\d{5,}:[A-Za-z0-9_-]{20,}/);
+  const m = text.match(TOKEN_SEARCH_RE);
   return m ? m[0] : text;
 }
 els.tokenInput.addEventListener('paste', () => setTimeout(() => { els.tokenInput.value = extractToken(els.tokenInput.value); }, 0));
@@ -382,14 +1093,26 @@ async function refreshChatsUI() {
   try {
     const json = await backendChats();
     els.chatsSelect.innerHTML = '';
-    if (json.ok && json.chats?.length) {
+    const chats = json.ok ? [...(json.chats || [])] : [];
+    // Include previously saved chat from IndexedDB cache even if getUpdates has no recent messages.
+    const cached = await readDriveCache(state.tokenHash);
+    if (cached?.storageChatId && !chats.some((c) => String(c.id) === String(cached.storageChatId))) {
+      chats.unshift({
+        id: String(cached.storageChatId),
+        title: cached.storageChatTitle || `Saved chat (${cached.storageChatId})`,
+      });
+    }
+    if (chats.length) {
       const ph = document.createElement('option'); ph.value = ''; ph.textContent = 'Choose a chat'; els.chatsSelect.appendChild(ph);
-      json.chats.forEach((c) => {
+      chats.forEach((c) => {
         const opt = document.createElement('option');
         opt.value = c.id; opt.dataset.title = c.title || '';
         opt.textContent = c.title || 'Chat'; els.chatsSelect.appendChild(opt);
       });
-      if (state.storageChatId && json.chats.some((c) => String(c.id) === String(state.storageChatId))) els.chatsSelect.value = String(state.storageChatId);
+      const preferred = state.storageChatId || cached?.storageChatId;
+      if (preferred && chats.some((c) => String(c.id) === String(preferred))) {
+        els.chatsSelect.value = String(preferred);
+      }
       els.noChatsHelp.hidden = true; els.chatsSelect.disabled = false; els.btnSetup.disabled = false;
     } else {
       const opt = document.createElement('option'); opt.value = ''; opt.textContent = 'No chats found'; opt.disabled = true; els.chatsSelect.appendChild(opt);
@@ -400,16 +1123,19 @@ async function refreshChatsUI() {
   finally { setBusy(els.btnRefreshChats, false); }
 }
 els.btnValidate.addEventListener('click', async () => {
-  if (IS_STATIC_HOST) return setupError(STATIC_CONFIG_HINT);
+  if (!WORKER_URL) return setupError(WORKER_CONFIG_HINT);
   const raw = els.tokenInput.value.trim();
   if (!raw) return setupError('Paste your bot token first.');
   const token = extractToken(raw); els.tokenInput.value = token;
-  if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) return setupError("That isn’t a token. Paste the one from @BotFather — it starts with numbers and a colon.");
+  if (!TOKEN_RE.test(token)) return setupError("That isn't a token. Paste the one from @BotFather — it starts with numbers and a colon.");
   setupError(''); setBusy(els.btnValidate, true, 'Connecting…');
   try {
     const json = await backendValidate(token);
-    if (!json.ok) return setupError(json.error || 'Couldn’t connect. Check the token and try again.');
-    state.token = token; applyBotIdentity(json.bot); saveSession();
+    if (!json.ok) return setupError(json.error || "Couldn't connect. Check the token and try again.");
+    state.token = token;
+    state.tokenHash = await computeTokenHash(token);
+    applyBotIdentity(json.bot);
+    saveSession();
     els.step1.hidden = true; els.step2.hidden = false;
     await refreshChatsUI(); els.chatsSelect.focus({ preventScroll: true });
   } catch (e) { setupError('Network problem. Please try again.'); }
@@ -426,9 +1152,10 @@ els.btnSetup.addEventListener('click', async () => {
   try {
     const json = await backendSelectChat(chatId, chatTitle);
     if (!json.ok) return setupError(json.error || 'Could not open Drive.');
-    state.storageChatId = chatId;
-    state.storageChatTitle = json.chat_title || chatTitle; saveSession();
-    enterApp(); await loadData();
+    state.storageChatId = String(chatId);
+    state.storageChatTitle = json.chat_title || chatTitle;
+    saveSession();
+    enterApp();
     if (json.restored && (json.restored.files || json.restored.folders)) {
       const r = json.restored;
       toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'} from Telegram`);
@@ -439,8 +1166,11 @@ els.btnSetup.addEventListener('click', async () => {
   finally { setBusy(els.btnSetup, false); }
 });
 els.btnLogout.addEventListener('click', () => {
-  state.token = ''; state.bot = null; state.storageChatId = null; state.storageChatTitle = null;
-  state.files = []; state.explicitFolders = []; state.currentPath = ''; state.mode = 'drive'; state.query = '';
+  state.token = ''; state.tokenHash = ''; state.bot = null;
+  state.storageChatId = null; state.storageChatTitle = null;
+  state.indexMessageId = null; state.indexFileId = null; state.indexUpdatedAt = null;
+  state.files = []; state.folderRecords = []; state.explicitFolders = [];
+  state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
   clearSession(); closeSidebar(); closeMenu();
   els.appView.hidden = true; els.setupView.hidden = false;
   els.step1.hidden = false; els.step2.hidden = true; els.tokenInput.value = '';
@@ -457,7 +1187,7 @@ const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' });
 function childFolders(path) {
   return [...knownFolderPaths()].filter((p) => parentPath(p) === path).sort(byName).map((p) => ({ kind: 'folder', path: p, name: baseName(p) }));
 }
-function folderFileCount(path) { return state.files.filter((f) => isUnder(f.folder_path || '', path)).length; }
+function folderFileCount(path) { return state.files.filter((f) => f.folder_path && isUnder(f.folder_path, path)).length; }
 function currentItems() {
   const q = state.query.trim().toLowerCase();
   if (q) {
@@ -469,7 +1199,7 @@ function currentItems() {
     return { folders, files };
   }
   if (state.mode === 'recent') {
-    return { folders: [], files: [...state.files].sort((a, b) => String(b.uploaded_at).localeCompare(String(a.uploaded_at || ''))) };
+    return { folders: [], files: [...state.files].sort((a, b) => String(b.uploaded_at || '').localeCompare(String(a.uploaded_at || ''))) };
   }
   return {
     folders: childFolders(state.currentPath),
@@ -507,7 +1237,7 @@ function renderTree() {
   const rows = [];
   const walk = (parent, depth) => {
     childrenOf(parent).forEach((p) => {
-      const active = state.mode === 'drive' && isUnder(state.currentPath, p);
+      const active = state.mode === 'drive' && state.currentPath && isUnder(state.currentPath, p);
       rows.push(`<button type="button" class="nav-item !py-2 ${active ? 'is-active' : ''}" style="padding-left:${1 + depth * 0.9}rem" data-tree-folder="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(baseName(p))}</span></button>`);
       walk(p, depth + 1);
     });
@@ -604,7 +1334,7 @@ els.searchInput.addEventListener('input', () => {
   searchTimer = setTimeout(() => { state.query = els.searchInput.value; renderNav(); renderBreadcrumb(); renderContent(); }, 160);
 });
 els.btnClearSearch.addEventListener('click', () => { els.searchInput.value = ''; state.query = ''; renderAll(); els.searchInput.focus(); });
-els.btnRefresh.addEventListener('click', async () => { await loadData(); toast('Updated'); });
+els.btnRefresh.addEventListener('click', async () => { await loadData({ forceRemote: true }); toast('Updated'); });
 
 /* View toggle */
 function setView(view, save = true) {
@@ -623,7 +1353,7 @@ try {
 } catch (e) { state.view = innerWidth < 640 ? 'list' : 'grid'; }
 setView(state.view, false);
 
-/* Open items */
+/* Open items & preview */
 function itemFromKey(key) {
   if (key.startsWith('folder:')) { const path = key.slice(7); return { kind: 'folder', path, name: baseName(path) }; }
   const id = key.slice(5); const file = state.files.find((f) => f.id === id);
@@ -648,7 +1378,7 @@ async function openPreview(file) {
   els.previewModal.hidden = false; document.body.style.overflow = 'hidden';
   els.btnPreviewClose.focus({ preventScroll: true });
   try {
-    const blob = await backendFileBlob(file, true);
+    const blob = await backendFileBlob(file);
     if (previewFile !== file || els.previewModal.hidden) return;
     previewObjectUrl = URL.createObjectURL(blob);
     if (isImage) els.previewImg.src = previewObjectUrl;
@@ -715,16 +1445,15 @@ function showNewMenu(anchor) {
     { iconName: 'folder', label: 'New folder', action: createFolderPrompt },
   ]);
 }
-els.btnNew.addEventListener('click', (e) => { closeSidebar(); showNewMenu(els.btnNew); });
+els.btnNew.addEventListener('click', () => { closeSidebar(); showNewMenu(els.btnNew); });
 els.mNavNew.addEventListener('click', (e) => showNewMenu(e.currentTarget));
 async function syncFromTelegram() {
-  if (!state.token) return;
+  if (!state.token || !state.storageChatId) return;
   toast('Restoring from Telegram…', 2500);
   try {
-    const json = await backendRestore(state.storageChatId);
+    const json = await restoreFromTelegram(state.storageChatId);
     if (!json.ok) { toast(json.error || 'Could not restore from Telegram.', 7000); return; }
-    if (json.chat_title) { state.storageChatTitle = json.chat_title; saveSession(); }
-    await loadData();
+    renderAll();
     const r = json.restored || { files: 0, folders: 0 };
     toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'}`);
   } catch (e) { toast(e.message || 'Could not restore from Telegram.', 7000); }
@@ -771,7 +1500,7 @@ els.promptForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const value = els.promptInput.value.trim();
   if (!validName(value)) {
-    els.promptError.textContent = 'Use a simple name — no / or \\.'; els.promptError.hidden = false; els.promptInput.focus(); return;
+    els.promptError.textContent = 'Use a simple name — no /, \\, or quotes.'; els.promptError.hidden = false; els.promptInput.focus(); return;
   }
   setBusy(els.btnPromptConfirm, true);
   try {
@@ -789,7 +1518,7 @@ async function createFolderPrompt() {
       if (knownFolderPaths().has(path)) throw new Error('That folder already exists here.');
       const json = await backendCreateFolder(path);
       if (!json.ok) throw new Error(json.error || 'Could not create the folder.');
-      await loadData(); toast(`Folder “${name}” created`);
+      renderAll(); toast(`Folder “${name}” created`);
     },
   });
 }
@@ -805,12 +1534,14 @@ async function renamePrompt(item) {
         if (knownFolderPaths().has(newPath)) throw new Error('That name is already used here.');
         const json = await backendRenameFolder(item.path, newPath);
         if (!json.ok) throw new Error(json.error || 'Could not rename.');
-        if (isUnder(state.currentPath, item.path)) state.currentPath = newPath + state.currentPath.slice(item.path.length);
+        if (state.currentPath && isUnder(state.currentPath, item.path)) {
+          state.currentPath = newPath + state.currentPath.slice(item.path.length);
+        }
       } else {
         const json = await backendRenameFile(item.id, name);
         if (!json.ok) throw new Error(json.error || 'Could not rename.');
       }
-      await loadData(); toast('Renamed');
+      renderAll(); toast('Renamed');
     },
   });
 }
@@ -821,9 +1552,15 @@ function movePrompt(item) {
   const options = ['', ...[...knownFolderPaths()].sort(byName)]
     .filter((p) => p !== currentParent)
     .filter((p) => !isFolder || !isUnder(p, item.path));
-  moveTarget = '';
+  moveTarget = options.length ? options[0] : null;
   els.moveDesc.textContent = isFolder ? item.name : item.file_name;
-  els.moveOptions.innerHTML = options.map((p) => `<button type="button" role="radio" aria-checked="${p === moveTarget}" class="move-option ${p === moveTarget ? 'is-selected' : ''}" data-move-path="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(p ? p.replaceAll('/', ' / ') : 'My Drive')}</span></button>`).join('');
+  if (options.length) {
+    els.moveOptions.innerHTML = options.map((p) => `<button type="button" role="radio" aria-checked="${p === moveTarget}" class="move-option ${p === moveTarget ? 'is-selected' : ''}" data-move-path="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(p ? p.replaceAll('/', ' / ') : 'My Drive')}</span></button>`).join('');
+    els.btnMoveConfirm.disabled = false;
+  } else {
+    els.moveOptions.innerHTML = '<p class="px-2 py-4 text-sm text-[#80868b]">No other folders to move into yet. Create a folder first.</p>';
+    els.btnMoveConfirm.disabled = true;
+  }
   showModal(els.moveModal);
 }
 els.moveOptions.addEventListener('click', (e) => {
@@ -834,12 +1571,12 @@ els.moveOptions.addEventListener('click', (e) => {
     b.classList.toggle('is-selected', selected); b.setAttribute('aria-checked', String(selected));
   });
 });
-function closeMove() { hideModal(els.moveModal); moveAction = null; }
+function closeMove() { hideModal(els.moveModal); moveAction = null; moveTarget = null; }
 els.btnMoveCancel.addEventListener('click', closeMove);
 els.moveModal.addEventListener('click', (e) => { if (e.target === els.moveModal) closeMove(); });
 els.moveForm.addEventListener('submit', async (e) => {
-  e.preventDefault(); if (!moveAction) return;
-  setBusy(els.moveForm.querySelector('[type=submit]'), true, 'Moving…');
+  e.preventDefault(); if (!moveAction || moveTarget === null) return;
+  setBusy(els.btnMoveConfirm, true, 'Moving…');
   try {
     const item = moveAction;
     if (item.kind === 'folder') {
@@ -847,13 +1584,15 @@ els.moveForm.addEventListener('submit', async (e) => {
       if (knownFolderPaths().has(newPath)) { toast('That folder already exists there.'); return; }
       const json = await backendRenameFolder(item.path, newPath);
       if (!json.ok) { toast(json.error || 'Could not move.'); return; }
-      if (isUnder(state.currentPath, item.path)) state.currentPath = newPath + state.currentPath.slice(item.path.length);
+      if (state.currentPath && isUnder(state.currentPath, item.path)) {
+        state.currentPath = newPath + state.currentPath.slice(item.path.length);
+      }
     } else {
       const json = await backendMoveFile(item.id, moveTarget);
       if (!json.ok) { toast(json.error || 'Could not move.'); return; }
     }
-    closeMove(); await loadData(); toast('Moved');
-  } finally { setBusy(els.moveForm.querySelector('[type=submit]'), false); }
+    closeMove(); renderAll(); toast('Moved');
+  } finally { setBusy(els.btnMoveConfirm, false); }
 });
 function deletePrompt(item) {
   deleteAction = item;
@@ -877,16 +1616,16 @@ els.btnDeleteConfirm.addEventListener('click', async () => {
     if (item.kind === 'folder') {
       const json = await backendDeleteFolder(item.path);
       if (!json.ok) { toast(json.error || 'Could not delete.'); return; }
-      if (isUnder(state.currentPath, item.path)) state.currentPath = parentPath(item.path);
+      if (state.currentPath && isUnder(state.currentPath, item.path)) state.currentPath = parentPath(item.path);
     } else {
       const json = await backendDeleteFile(item.id);
       if (!json.ok) { toast(json.error || 'Could not delete.'); return; }
     }
-    closeDelete(); await loadData(); toast('Deleted');
+    closeDelete(); renderAll(); toast('Deleted');
   } finally { setBusy(els.btnDeleteConfirm, false); }
 });
 
-/* ---------------- Uploads ---------------- */
+/* ---------------- Uploads (16 MiB binary chunks over Worker) ---------------- */
 function cleanSegment(s) { return String(s || '').replace(/[\\/]+/g, ' ').replace(/\s+/g, ' ').trim(); }
 function targetFor(file, folderUpload, overridePath = null) {
   const base = overridePath !== null ? overridePath : (state.mode === 'drive' ? state.currentPath : '');
@@ -896,129 +1635,127 @@ function targetFor(file, folderUpload, overridePath = null) {
   const folder = rel.slice(0, -1).map(cleanSegment).filter(Boolean).join('/');
   return folder ? joinPath(base, folder) : base;
 }
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const s = String(reader.result || '');
-      const i = s.indexOf(',');
-      resolve(i >= 0 ? s.slice(i + 1) : s);
-    };
-    reader.onerror = () => reject(new Error('Could not read the file.'));
-    reader.readAsDataURL(blob);
-  });
-}
-function makeUploadId() {
-  if (globalThis.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '');
-  return `u${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
-}
-const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-function retryableUploadError(msg) {
-  return /network|rate limit|too many|try again|timeout|timed out|temporarily/i.test(String(msg || ''));
-}
-async function gasUploadChunkWithRetry(params) {
-  let last = { ok: false, error: 'Network problem' };
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      last = await gasCall('files.upload', params);
-    } catch (err) { last = { ok: false, error: 'Network problem' }; }
-    if (last.ok || !retryableUploadError(last.error)) return last;
-    await sleepMs(1000 * Math.pow(2, attempt));
+
+async function uploadOne(file, folderPath) {
+  const chatId = String(state.storageChatId || '');
+  if (!chatId) {
+    finishUploadRow(file, false, 'No storage chat selected');
+    return false;
   }
-  return last;
-}
-async function uploadOneGas(file, folderPath) {
-  const chunkCount = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-  const uploadId = makeUploadId();
+  const fileName = cleanFileName(file.name);
+  if (!fileName) {
+    finishUploadRow(file, false, 'Invalid file name');
+    return false;
+  }
+  const cleanFolder = cleanPath(folderPath || '');
+  if (cleanFolder === null) {
+    finishUploadRow(file, false, 'Invalid folder path');
+    return false;
+  }
   const mimeType = file.type || 'application/octet-stream';
-  for (let i = 0; i < chunkCount; i++) {
-    const chunk = file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE));
-    let b64;
-    try { b64 = await blobToBase64(chunk); }
-    catch (err) { finishUploadRow(file, false, err.message || 'Could not read the file.'); return false; }
-    const json = await gasUploadChunkWithRetry({
-      upload_id: uploadId,
-      chunk_index: i,
-      chunk_count: chunkCount,
-      file_name: file.name,
-      file_size: file.size,
-      folder_path: folderPath || '',
-      mime_type: mimeType,
-      data: b64,
+
+  // Single document upload for files <= 16 MiB (safely under Telegram's 20 MB getFile limit).
+  if (file.size <= CHUNK_SIZE) {
+    const res = await tgUploadDocument({
+      chatId,
+      blob: file,
+      fileName,
+      caption: fileName,
+      onProgress: (loaded, total) => {
+        if (total > 0) updateUploadRow(file, Math.min(99, Math.round((loaded / total) * 100)));
+      },
     });
-    if (!json.ok) { finishUploadRow(file, false, json.error || 'Upload failed'); return false; }
-    updateUploadRow(file, Math.round(((i + 1) / chunkCount) * 100));
-  }
-  finishUploadRow(file, true, 'Done');
-  return true;
-}
-function uploadChunkFlask(chunk, meta) {
-  return new Promise((resolve) => {
-    const fd = new FormData();
-    fd.append('token', state.token);
-    fd.append('file', chunk, meta.fileName || 'chunk');
-    fd.append('upload_id', meta.uploadId);
-    fd.append('file_name', meta.fileName);
-    fd.append('file_size', String(meta.fileSize));
-    fd.append('chunk_index', String(meta.index));
-    fd.append('chunk_count', String(meta.chunkCount));
-    fd.append('folder_path', meta.folderPath || '');
-    fd.append('mime_type', meta.mimeType);
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload?split=1');
-    xhr.setRequestHeader('X-Bot-Token', state.token);
-    xhr.upload.onprogress = (e) => {
-      if (!e.lengthComputable) return;
-      const done = meta.index + (e.loaded / e.total);
-      updateUploadRow(meta.file, Math.round((done / meta.chunkCount) * 100));
-    };
-    xhr.onload = () => {
-      let json = {}; try { json = JSON.parse(xhr.responseText); } catch (err) {}
-      resolve(json);
-    };
-    xhr.onerror = () => resolve({ ok: false, error: 'Network problem' });
-    xhr.send(fd);
-  });
-}
-async function uploadOneFlaskChunked(file, folderPath) {
-  const chunkCount = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-  const uploadId = makeUploadId();
-  const mimeType = file.type || 'application/octet-stream';
-  for (let i = 0; i < chunkCount; i++) {
-    const chunk = file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE));
-    let json = { ok: false, error: 'Network problem' };
-    for (let attempt = 0; attempt < 4; attempt++) {
-      json = await uploadChunkFlask(chunk, {
-        file, fileName: file.name, uploadId, fileSize: file.size,
-        index: i, chunkCount, folderPath, mimeType,
-      });
-      if (json.ok || !retryableUploadError(json.error)) break;
-      await sleepMs(1000 * Math.pow(2, attempt));
+    if (!res.ok) {
+      finishUploadRow(file, false, res.error || 'Upload failed');
+      return false;
     }
-    if (!json.ok) { finishUploadRow(file, false, json.error || 'Upload failed'); return false; }
-    updateUploadRow(file, Math.round(((i + 1) / chunkCount) * 100));
+    const doc = res.result?.document || {};
+    if (!doc.file_id) {
+      finishUploadRow(file, false, 'Telegram did not return a file ID');
+      return false;
+    }
+    const uploadedAt = nowIso();
+    if (cleanFolder) ensureFolderLocal(cleanFolder);
+    state.files.unshift({
+      id: makeId(),
+      file_name: fileName,
+      folder_path: cleanFolder,
+      file_id: String(doc.file_id),
+      file_size: Number(doc.file_size || file.size),
+      mime_type: mimeType,
+      message_id: Number(res.result?.message_id) || 0,
+      chat_id: chatId,
+      uploaded_at: uploadedAt,
+      chunk_count: 0,
+      chunk_manifest: null,
+    });
+    await writeDriveCache();
+    finishUploadRow(file, true, 'Done');
+    return true;
   }
+
+  // Multi-chunk upload for files > 16 MiB.
+  const chunkCount = Math.ceil(file.size / CHUNK_SIZE);
+  const manifest = [];
+  for (let i = 0; i < chunkCount; i++) {
+    const start = i * CHUNK_SIZE;
+    const end = Math.min(file.size, start + CHUNK_SIZE);
+    const chunk = file.slice(start, end);
+    const caption = `${fileName} part ${i + 1}/${chunkCount}`;
+    const res = await tgUploadDocument({
+      chatId,
+      blob: chunk,
+      fileName,
+      caption,
+      onProgress: (loaded, total) => {
+        const partFrac = total > 0 ? loaded / total : 0;
+        const pct = Math.min(99, Math.round(((i + partFrac) / chunkCount) * 100));
+        updateUploadRow(file, pct);
+      },
+    });
+    if (!res.ok || !res.result?.document?.file_id) {
+      // Best-effort cleanup of partial chunks so the chat isn't left cluttered.
+      for (const sent of manifest) {
+        if (sent.telegram_message_id) {
+          tgCall('deleteMessage', {
+            jsonBody: { chat_id: chatId, message_id: sent.telegram_message_id },
+            maxAttempts: 1,
+          }).catch(() => {});
+        }
+      }
+      finishUploadRow(file, false, res.error || 'Upload failed');
+      return false;
+    }
+    const doc = res.result.document;
+    manifest.push({
+      chunk_index: i,
+      telegram_file_id: String(doc.file_id),
+      telegram_message_id: Number(res.result.message_id) || 0,
+      chunk_size: Number(doc.file_size || (end - start)),
+    });
+    updateUploadRow(file, Math.min(99, Math.round(((i + 1) / chunkCount) * 100)));
+  }
+
+  const uploadedAt = nowIso();
+  if (cleanFolder) ensureFolderLocal(cleanFolder);
+  state.files.unshift({
+    id: makeId(),
+    file_name: fileName,
+    folder_path: cleanFolder,
+    file_id: '',
+    file_size: file.size,
+    mime_type: mimeType,
+    message_id: 0,
+    chat_id: chatId,
+    uploaded_at: uploadedAt,
+    chunk_count: manifest.length,
+    chunk_manifest: manifest,
+  });
+  await writeDriveCache();
   finishUploadRow(file, true, 'Done');
   return true;
 }
-function uploadOne(file, folderPath) {
-  if (IS_GAS) return uploadOneGas(file, folderPath);
-  if (file.size > SINGLE_UPLOAD_LIMIT) return uploadOneFlaskChunked(file, folderPath);
-  return new Promise((resolve) => {
-    const fd = new FormData();
-    fd.append('token', state.token); fd.append('file', file); fd.append('folder_path', folderPath || '');
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload'); xhr.setRequestHeader('X-Bot-Token', state.token);
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) updateUploadRow(file, Math.round((e.loaded / e.total) * 100)); };
-    xhr.onload = () => {
-      let json = {}; try { json = JSON.parse(xhr.responseText); } catch (err) {}
-      finishUploadRow(file, json.ok, json.ok ? 'Done' : (json.error || 'Upload failed'));
-      resolve(!!json.ok);
-    };
-    xhr.onerror = () => { finishUploadRow(file, false, 'Network problem'); resolve(false); };
-    xhr.send(fd);
-  });
-}
+
 const uploadRows = new Map();
 function ensureUploadRow(file) {
   if (uploadRows.has(file)) return uploadRows.get(file);
@@ -1034,7 +1771,7 @@ function updateUploadRow(file, pct) {
 }
 function finishUploadRow(file, ok, text) {
   const row = ensureUploadRow(file);
-  row.bar.style.width = ok ? '100%' : '100%';
+  row.bar.style.width = '100%';
   row.bar.style.background = ok ? '#188038' : '#b3261e';
   row.status.textContent = text; row.status.className = ok ? '' : 'shrink-0 text-[#b3261e] dark:text-[#f2b8b5]';
 }
@@ -1045,18 +1782,22 @@ async function queueUploads(fileList, folderUpload = false, targetOverride = nul
   let successes = 0; let failures = 0;
   for (const file of files) {
     ensureUploadRow(file);
-    if (state.limitMB && file.size > state.limitMB * 1024 * 1024) {
-      finishUploadRow(file, false, `Too big · max ${state.limitMB} MB`); failures++; continue;
-    }
     if (file.size === 0) {
-      finishUploadRow(file, false, 'Empty files aren’t supported'); failures++; continue;
+      finishUploadRow(file, false, "Empty files aren't supported"); failures++; continue;
     }
     const ok = await uploadOne(file, targetFor(file, folderUpload, targetOverride));
-    if (ok) successes++; else failures++;
+    if (ok) {
+      successes++;
+      renderAll();
+    } else {
+      failures++;
+    }
   }
-  if (successes) await loadData();
+  if (successes) {
+    await syncIndexBestEffort();
+  }
   if (!failures) setTimeout(() => { els.uploadPanel.hidden = true; toast(successes === 1 ? 'File uploaded' : `${successes} files uploaded`); }, 900);
-  else toast(failures === 1 ? 'One upload didn’t work' : `${failures} uploads didn’t work`, 6000);
+  else toast(failures === 1 ? "One upload didn't work" : `${failures} uploads didn't work`, 6000);
 }
 els.btnUploadClose.addEventListener('click', () => { els.uploadPanel.hidden = true; });
 els.uploadInput.addEventListener('change', () => { queueUploads(els.uploadInput.files); els.uploadInput.value = ''; });
@@ -1099,7 +1840,7 @@ document.addEventListener('keydown', (e) => {
     else if (!els.promptModal.hidden) closePrompt();
     else if (!els.menu.hidden) closeMenu();
     else if (state.query) { els.searchInput.value = ''; state.query = ''; renderAll(); }
-    else if (!els.sidebar.classList.contains('open')) closeSidebar();
+    else if (els.sidebar.classList.contains('open')) closeSidebar();
   }
   if (e.key === '/' && state.appActive && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)) { e.preventDefault(); els.searchInput.focus(); }
 });
@@ -1113,27 +1854,44 @@ els.btnInstall.addEventListener('click', async () => {
   deferredInstallPrompt = null; els.installBar.hidden = true;
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./service-worker.js').catch(() => {});
+
 (async function init() {
-  if (IS_STATIC_HOST) {
+  if (!WORKER_URL) {
     els.tokenInput.focus({ preventScroll: true });
-    setupError(STATIC_CONFIG_HINT);
+    setupError(WORKER_CONFIG_HINT);
     return;
   }
   const saved = loadSession();
   if (!saved?.token) { els.tokenInput.focus({ preventScroll: true }); return; }
-  state.token = saved.token; state.storageChatId = saved.storageChatId || null; state.storageChatTitle = saved.storageChatTitle || null;
+
+  state.token = saved.token;
+  state.tokenHash = await computeTokenHash(saved.token);
+  state.storageChatId = saved.storageChatId ? String(saved.storageChatId) : null;
+  state.storageChatTitle = saved.storageChatTitle || null;
   if (saved.bot) applyBotIdentity(saved.bot);
-  try {
-    const json = await backendConfig();
-    if (json.ok && json.storage_chat_id) {
-      state.storageChatId = json.storage_chat_id; state.storageChatTitle = json.chat_title || state.storageChatTitle;
-      if (!state.bot && json.bot_username) applyBotIdentity({ username: json.bot_username, first_name: json.bot_username });
-      saveSession(); enterApp(); await loadData(); return;
-    }
-  } catch (e) {}
+
+  const cached = await readDriveCache(state.tokenHash);
+  if (cached && (!state.storageChatId || String(cached.storageChatId) === state.storageChatId)) {
+    state.storageChatId = state.storageChatId || (cached.storageChatId ? String(cached.storageChatId) : null);
+    state.storageChatTitle = state.storageChatTitle || cached.storageChatTitle || null;
+    state.files = Array.isArray(cached.files) ? cached.files : [];
+    setFolderRecords(cached.folders || []);
+    state.indexMessageId = cached.indexMessageId || null;
+    state.indexFileId = cached.indexFileId || null;
+    state.indexUpdatedAt = cached.indexUpdatedAt || null;
+    if (!state.bot && cached.botUsername) applyBotIdentity({ username: cached.botUsername, first_name: cached.botUsername });
+  }
+
+  if (state.storageChatId) {
+    saveSession();
+    enterApp();
+    await loadData();
+    return;
+  }
+
   els.tokenInput.value = state.token;
-  if (state.bot) { els.step1.hidden = true; els.step2.hidden = false; refreshChatsUI(); }
+  if (state.bot) {
+    els.step1.hidden = true; els.step2.hidden = false;
+    refreshChatsUI();
+  }
 })();
-
-
-

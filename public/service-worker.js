@@ -1,5 +1,5 @@
 /* Telegram Cloud Storage - Service Worker */
-const CACHE_NAME = 'telegram-cloud-v10';
+const CACHE_NAME = 'telegram-cloud-v11';
 const ASSETS = [
   './',
   './style.css',
@@ -29,8 +29,7 @@ self.addEventListener('activate', (event) => {
 });
 
 // Fetch:
-//  - Cross-origin requests (e.g. the Apps Script backend) pass straight through.
-//  - Same-origin /api/* requests always go to the network.
+//  - Cross-origin requests (e.g. the Cloudflare Worker proxy) pass straight through.
 //  - Same-origin GET assets and navigation requests are network-first with a
 //    cached fallback so updates are picked up without a cache bump.
 self.addEventListener('fetch', (event) => {
@@ -38,7 +37,6 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
 
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/')) return;
   if (req.method !== 'GET') return;
 
   if (req.mode === 'navigate') {

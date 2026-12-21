@@ -1,14 +1,8 @@
-# Local runtime state (do not commit)
-storage.db
-storage.db-journal
-.env
-.tmp/
+# Cloudflare Wrangler / Node
+.wrangler/
+node_modules/
+.dev.vars
 *.log
-
-# Python
-venv/
-__pycache__/
-*.pyc
 
 # OS / editor
 .DS_Store
