@@ -581,8 +581,13 @@ function handleBotSelectChat_(body) {
 function handleBotConfig_(body) {
   var token = cleanToken_(body.token);
   if (!token) return { ok: false, error: 'token required' };
-  var row = findConfig_(tokenHash_(token));
+  var h = tokenHash_(token);
+  var row = findConfig_(h);
   if (!row) return { ok: false, error: 'no storage chat selected' };
+  // Existing drives created before the index feature get indexed on first login.
+  if (!row.index_message_id) {
+    syncIndexBestEffort_(token, h, String(row.storage_chat_id || ''));
+  }
   return {
     ok: true,
     bot_username: row.bot_username || null,

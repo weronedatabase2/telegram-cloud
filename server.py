@@ -883,6 +883,9 @@ def bot_config():
     conn.close()
     if not row:
         return jsonify({'ok': False, 'error': 'no storage chat selected'}), 404
+    # Existing drives created before the index feature get indexed on first login.
+    if not (row['index_message_id'] if 'index_message_id' in row.keys() else None):
+        _sync_index_best_effort(token, h)
     return jsonify({
         'ok': True,
         'bot_username': row['bot_username'],
