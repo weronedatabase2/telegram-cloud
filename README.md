@@ -4,19 +4,28 @@ A self-hosted cloud storage that turns your **Telegram account** (via a Telegram
 
 ## How it works
 
-1. You create a bot with [@BotFather](https://t.me/BotFather) and paste its API token into the webapp.
-2. Files you upload are sent to a Telegram chat/channel your bot has access to using the Bot API `sendDocument` method. The actual file bytes live on **Telegram's servers**; this server only stores metadata (name, size, file_id, date) in a local SQLite database.
-3. Downloads are proxied through your server; the Telegram file URL (which contains the token) is only used server-side to fetch the bytes.
+1. You create a bot with [@BotFather](https://t.me/BotFather) and paste its API token into the webapp. Anyone can use the hosted app with their own bot token — metadata is namespaced by `sha256(token)` and the token itself is never stored.
+2. Files you upload are sent to a Telegram chat/channel your bot has access to using the Bot API `sendDocument` method. The actual file bytes live on **Telegram's servers**; the app only stores metadata (name, size, file_id, folders, chunk manifests) — in SQLite for Flask, or a Google Spreadsheet for Apps Script.
+3. Downloads are proxied through your backend; the Telegram file URL (which contains the token) is only used server-side (or inside Apps Script) to fetch the bytes.
+4. After every metadata change the app also publishes a small JSON index document (`telegram-cloud-index.json`) to the storage chat and pins it. This is the backup copy of your drive metadata: if you log in with the **same bot token** on another device or a fresh deployment, the app restores your files, folders and chunk manifests from that pinned index.
 
-## Telegram limits (enforced by this app)
+## Telegram limits and how the app works around them
 
-| File type | Telegram Bot API limit |
-|-----------|------------------------|
-| Document  | **50 MB** per file |
-| Photo     | 10 MB |
-| Video     | 50 MB |
+| Telegram Bot API operation | Limit |
+|----------------------------|-------|
+| `sendDocument` (upload) | **50 MB** per document |
+| `getFile` (download) | **20 MB** per file |
+| `getUpdates` | only recent chats (last ~24h) |
 
-This app enforces the **50 MB document limit** and shows it in the UI. For files up to **2 GB**, you would need the MTProto (Telegram Client) API instead of the Bot API.
+Files are uploaded in **4 MiB chunks**, each stored as its own Telegram document. That keeps every Telegram request well below both the 50 MB upload and 20 MB download limits, so the app supports logical files up to **2 GB** each (the limit returned by the API as `limit_mb: 2048`). A 2 GB file becomes 512 documents in the storage chat. The legacy single-request Flask route still accepts up to 50 MB; bigger files use the chunked route automatically.
+
+## Restore on another device / deployment
+
+- **Same backend (another browser/device):** the shared backend metadata already has your drive — just log in with the same bot token.
+- **Fresh backend (new server with an empty SQLite DB, or a new Apps Script project):** paste the same bot token, choose the storage chat, and the backend automatically reads the pinned `telegram-cloud-index.json` from that chat and rebuilds the drive metadata (files, folders, chunk manifests). You can also trigger this anytime from the account menu → **Restore from Telegram**.
+- **Pinning:** Telegram allows bots to pin messages in private chats. In a group/channel the bot must be an admin with pin rights (`can_pin_messages` / `can_edit_messages`). If pinning fails, uploads still work and metadata stays in the backend, but there is no pinned index to restore from a fresh backend.
+- **Choosing the chat on a fresh backend:** `getUpdates` only lists chats with recent activity, so on a brand-new backend if your chat doesn't appear, open your bot in Telegram, send `/start` (or any message), then tap **Refresh**.
+- The index tracks the latest metadata snapshot; one pinned JSON document can be up to Telegram's 20 MB `getFile` download limit (thousands of files).
 
 ## Quick start
 
@@ -72,7 +81,7 @@ apps-script/
 public/
   index.html       PWA shell (setup + Drive-style views)
   config.js        Backend selector (empty = Flask, or Apps Script /exec URL)
-  app.js           Frontend logic + Flask/Apps Script API adapters
+  app.js           Frontend logic + Flask/Apps Script API adapters + restore menu
   style.css        Small shared layer (menus/dialogs); layout is Tailwind
   tailwind.js      Vendored Tailwind CSS browser build (offline-friendly)
   manifest.json    Web app manifest (installable)
@@ -107,12 +116,14 @@ Apps Script Web App in `apps-script/`.
 
 In Apps Script mode the frontend talks to one JSON endpoint (`action` +
 `token` in a `text/plain` POST body to avoid CORS preflight), uploads files in
-4 MiB chunks (each sent to Telegram as a document), and downloads chunked
-files as base64 parts reassembled in the browser. Metadata lives in an
-auto-created Google Spreadsheet; the bot token is never stored (only its
-SHA-256 hash). Because `service-worker.js` uses relative paths and the frontend
-uses relative asset URLs, it works both at a domain root and under a project
-path such as `/<repo>/`.
+4 MiB chunks (each sent to Telegram as a document, up to 2 GB per file), and
+downloads chunked files as base64 parts reassembled in the browser. Metadata
+lives in an auto-created Google Spreadsheet keyed by `sha256(bot token)`, and
+is mirrored to a pinned `telegram-cloud-index.json` document in each storage
+chat for restore. The bot token is never stored (only its SHA-256 hash).
+Because `service-worker.js` uses relative paths and the frontend uses relative
+asset URLs, it works both at a domain root and under a project path such as
+`/<repo>/`.
 
 ## Endpoints (Flask)
 
@@ -124,7 +135,7 @@ path such as `/<repo>/`.
 | GET | `/api/bot/config` | Get selected storage chat |
 | GET | `/api/files` | List stored files for a token |
 | POST | `/api/upload` | Upload a file (multipart/form-data) into a folder |
-| POST | `/api/upload?split=1` | Chunked upload (4 MiB chunks, returns a manifest-backed file) |
+| POST | `/api/upload?split=1` | Chunked upload (4 MiB chunks, each stored as a Telegram document; up to 2 GB) |
 | GET | `/api/download/:id` | Proxy download from Telegram (`?inline=1` for preview) |
 | DELETE | `/api/files/:id` | Delete file from Telegram + metadata |
 | GET | `/api/folders` | List explicit folders for a token |
@@ -133,11 +144,13 @@ path such as `/<repo>/`.
 | POST | `/api/folders/rename` | Rename/move a folder (updates paths beneath it) |
 | POST | `/api/files/move` | Move a file to another folder |
 | POST | `/api/files/rename` | Rename a file |
+| POST | `/api/restore` | Rebuild metadata from the pinned Telegram index document |
 
 The Apps Script backend exposes the same operations as `action` names:
-`bot.validate`, `bot.chats`, `bot.select-chat`, `bot.config`, `files.list`,
-`files.upload`, `files.download`, `files.delete`, `files.rename`, `files.move`,
-`folders.list`, `folders.create`, `folders.delete`, `folders.rename`.
+`bot.validate`, `bot.chats`, `bot.select-chat`, `bot.config`, `bot.restore`,
+`files.list`, `files.upload`, `files.download`, `files.delete`,
+`files.rename`, `files.move`, `folders.list`, `folders.create`,
+`folders.delete`, `folders.rename`.
 
 The bot token is sent per-request (via the `X-Bot-Token` header for Flask, or
 the JSON body for Apps Script) and is **not stored** persistently by either
@@ -149,7 +162,7 @@ is kept only in this tab's `sessionStorage`.
 - This is a **personal / self-hosted** tool. The bot token gives full control of the bot, so treat it like a password.
 - Tokens are held only in the browser tab's `sessionStorage` (never written to disk by this server) and are cleared on logout.
 - Downloads are proxied through this server, so the token-bearing Telegram file URL is only used server-side.
-- For multi-user or production use, add authentication, rate limiting, and encrypt at-rest tokens.
+- Anyone can share one Apps Script deployment by entering their own bot token: metadata rows are isolated by `sha256(token)` and each token gets its own pinned index document in its own storage chat. (The shared Google Spreadsheet is operated by the deployer, so self-host if you don't want a shared metadata operator.) For production use, add rate limiting and access controls.
 
 ## Requirements
 

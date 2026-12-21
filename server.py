@@ -17,11 +17,19 @@ How it works
    browser.
 
 Telegram Bot API limits (as of this writing):
-  * Documents (sendDocument): up to 50 MB per file
+  * Documents (sendDocument): up to 50 MB per request
+  * Downloads (getFile): up to 20 MB per request
   * Photos: up to 10 MB
-  * Videos: up to 50 MB
-This app enforces the 50 MB document limit. For files up to 2 GB you would
-need the MTProto (Telegram Client) API instead of the Bot API.
+
+To go beyond those limits, files are uploaded in 4 MiB chunks, each stored as
+its own Telegram document (the manifest is kept in metadata and each chunk is
+well under both the upload and download limits). The app supports files up to
+2 GB this way.
+
+Every metadata change also writes a small JSON index document to the storage
+chat and pins it. If the local database is lost (or the same bot token is used
+on a fresh deployment), the metadata is restored from that pinned document via
+POST /api/restore.
 
 Endpoints
 ---------
@@ -31,8 +39,10 @@ POST   /api/bot/select-chat- pick the storage chat/channel for a bot
 GET    /api/bot/config     - get the selected storage chat for a token
 GET    /api/files          - list stored files for a token
 POST   /api/upload         - upload a file (multipart/form-data)
+POST   /api/upload?split=1 - chunked upload (4 MiB chunks, up to 2 GB)
 GET    /api/download/<id>  - proxy download from Telegram
 DELETE /api/files/<id>     - delete a file from Telegram + local metadata
+POST   /api/restore        - rebuild metadata from the pinned Telegram index
 
 Run
 ---
@@ -47,10 +57,9 @@ import re
 import json
 import math
 import hashlib
-import shutil
 import sqlite3
+import threading
 import uuid
-import tempfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -67,16 +76,33 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, 'storage.db')
 TELEGRAM_API_BASE = 'https://api.telegram.org/bot{token}/{method}'
 
-# Telegram Bot API document upload limit: 50 MB
-MAX_FILE_SIZE = 50 * 1024 * 1024
+# Single Bot API document upload limit (legacy non-chunked upload route).
+SINGLE_UPLOAD_MAX = 50 * 1024 * 1024
+# Maximum logical file size. Large files are split into 4 MiB chunks, each sent
+# as a separate Telegram document, which works around both the 50 MB upload
+# limit and the 20 MB getFile download limit of the Bot API.
+MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024  # 2 GB
 # Chunk size used by the chunked upload protocol (4 MiB). Each chunk is
 # uploaded to Telegram as a separate document and reassembled on download.
 CHUNK_SIZE = 4 * 1024 * 1024
+MAX_CHUNKS = max(1, math.ceil(MAX_FILE_SIZE / CHUNK_SIZE))
+
+# Telegram-backed metadata index (used to restore the drive on a fresh server).
+INDEX_FILE_NAME = 'telegram-cloud-index.json'
+INDEX_CAPTION_MARKER = 'Telegram Cloud index'
+INDEX_FORMAT = 'telegram-cloud-index'
+INDEX_VERSION = 1
 
 app = Flask(__name__, static_folder='public', static_url_path='')
-# Allow multipart overhead on top of the 50 MB file cap; the app enforces the
-# exact 50 MB limit with a clear message. Upload temp files go to TMPDIR (disk).
+# Chunked requests are only ~4 MiB; the legacy single upload allows 50 MB plus
+# multipart overhead. The app enforces exact limits with clear messages.
 app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024
+
+# Serialises index-document sync so concurrent edits don't pin a stale index.
+index_lock = threading.Lock()
+# Recently completed chunked uploads (file_id key -> final JSON response) so a
+# retried final chunk after a lost response doesn't re-upload the whole file.
+chunk_done = {}
 
 # Per-file chunk upload state (in-memory, dev server only)
 # Structure: file_id -> {
@@ -158,8 +184,9 @@ def init_db():
     ''')
     # Migrations for databases created before these columns existed
     cols = [r[1] for r in conn.execute("PRAGMA table_info(bot_config)").fetchall()]
-    if 'chat_title' not in cols:
-        conn.execute('ALTER TABLE bot_config ADD COLUMN chat_title TEXT')
+    for col in ('chat_title', 'index_message_id', 'index_file_id', 'index_updated_at'):
+        if col not in cols:
+            conn.execute(f'ALTER TABLE bot_config ADD COLUMN {col} TEXT')
     fcols = [r[1] for r in conn.execute("PRAGMA table_info(files)").fetchall()]
     if 'folder_path' not in fcols:
         conn.execute("ALTER TABLE files ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''")
@@ -343,6 +370,325 @@ init_db()
 
 
 # ---------------------------------------------------------------------------
+# Telegram-backed metadata index (restore on a new device / fresh backend)
+# ---------------------------------------------------------------------------
+def build_index_payload(h):
+    """Snapshot all metadata for a bot token hash as a JSON-serialisable dict."""
+    conn = get_conn()
+    cfg = conn.execute('SELECT * FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+    rows = conn.execute('''
+        SELECT id, file_name, folder_path, file_id, file_size, mime_type,
+               message_id, chat_id, uploaded_at, chunk_count, chunk_manifest
+        FROM files WHERE bot_token_hash=? ORDER BY uploaded_at
+    ''', (h,)).fetchall()
+    folder_rows = conn.execute(
+        'SELECT path, created_at FROM folders WHERE bot_token_hash=? ORDER BY path', (h,)
+    ).fetchall()
+    conn.close()
+
+    files = []
+    for r in rows:
+        manifest = parse_manifest(r)
+        files.append({
+            'id': r['id'],
+            'file_name': r['file_name'],
+            'folder_path': r['folder_path'] or '',
+            'file_id': r['file_id'] or '',
+            'file_size': r['file_size'] or 0,
+            'mime_type': r['mime_type'] or 'application/octet-stream',
+            'message_id': r['message_id'] or 0,
+            'chat_id': str(r['chat_id'] or ''),
+            'uploaded_at': r['uploaded_at'] or '',
+            'chunk_count': int(r['chunk_count'] or 0),
+            'chunk_manifest': manifest if manifest else None,
+        })
+    return {
+        'format': INDEX_FORMAT,
+        'version': INDEX_VERSION,
+        'bot_username': (cfg['bot_username'] if cfg else None),
+        'chat_title': (cfg['chat_title'] if cfg else None),
+        'storage_chat_id': str(cfg['storage_chat_id']) if cfg and cfg['storage_chat_id'] else '',
+        'updated_at': now_iso(),
+        'files': files,
+        'folders': [{'path': r['path'], 'created_at': r['created_at'] or ''} for r in folder_rows],
+    }
+
+
+def sync_index(token, h=None, chat_id=None):
+    """Publish the metadata index to the storage chat as a pinned document.
+
+    Best-effort from callers' point of view: the local DB is already updated,
+    so a failure here only delays restore-on-a-new-backend. The previous pinned
+    index is deleted only after the new one has been sent and pinned.
+    """
+    h = h or token_hash(token)
+    conn = get_conn()
+    cfg = conn.execute('SELECT * FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+    conn.close()
+    if not cfg:
+        return {'ok': False, 'error': 'no storage chat selected'}
+    target_chat = str(chat_id or cfg['storage_chat_id'] or '').strip()
+    if not target_chat:
+        return {'ok': False, 'error': 'no storage chat selected'}
+
+    with index_lock:
+        payload = build_index_payload(h)
+        payload['storage_chat_id'] = target_chat
+        data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+        result = tg_post(
+            token,
+            'sendDocument',
+            data={'chat_id': target_chat, 'caption': INDEX_CAPTION_MARKER},
+            files={'document': (INDEX_FILE_NAME, data, 'application/json')},
+        )
+        if not result.get('ok'):
+            return {'ok': False, 'error': result.get('error', 'could not publish index')}
+        sent = result.get('result', {})
+        message_id = sent.get('message_id')
+        doc = sent.get('document', {})
+        file_id = doc.get('file_id')
+        if not message_id or not file_id:
+            return {'ok': False, 'error': 'telegram returned an incomplete index message'}
+
+        pin = tg_post(token, 'pinChatMessage', data={
+            'chat_id': target_chat,
+            'message_id': message_id,
+            'disable_notification': 'true',
+        })
+        if not pin.get('ok'):
+            # Without pinning the index can't be found on a fresh backend; remove
+            # the unpinned copy so the chat isn't cluttered and keep any old one.
+            tg_post(token, 'deleteMessage', data={
+                'chat_id': target_chat, 'message_id': message_id,
+            })
+            return {'ok': False, 'error': pin.get('error', 'could not pin index')}
+
+        conn = get_conn()
+        cfg = conn.execute('SELECT * FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+        old_message_id = cfg['index_message_id'] if cfg else None
+        old_chat_id = str(cfg['storage_chat_id']) if cfg and cfg['storage_chat_id'] else target_chat
+        updated_at = now_iso()
+        conn.execute('''
+            UPDATE bot_config SET index_message_id=?, index_file_id=?, index_updated_at=?
+            WHERE bot_token_hash=?
+        ''', (str(message_id), str(file_id), updated_at, h))
+        conn.commit()
+        conn.close()
+        if old_message_id and old_chat_id == target_chat and str(old_message_id) != str(message_id):
+            tg_post(token, 'deleteMessage', data={
+                'chat_id': target_chat, 'message_id': old_message_id,
+            })
+        return {'ok': True, 'message_id': message_id, 'file_id': file_id, 'updated_at': updated_at}
+
+
+def _sync_index_best_effort(token, h):
+    try:
+        return sync_index(token, h)
+    except Exception:
+        return {'ok': False, 'error': 'index sync failed'}
+
+
+def fetch_pinned_index(token, chat_id):
+    """Read and parse the pinned metadata index document from a chat."""
+    chat = tg_get(token, 'getChat', params={'chat_id': chat_id})
+    if not chat.get('ok'):
+        return {'ok': False, 'error': chat.get('error', 'could not access chat')}
+    chat_info = chat.get('result', {})
+    pinned = chat_info.get('pinned_message') or {}
+    doc = pinned.get('document') or {}
+    caption = pinned.get('caption') or ''
+    if not doc or (doc.get('file_name') != INDEX_FILE_NAME and caption != INDEX_CAPTION_MARKER):
+        return {
+            'ok': False,
+            'not_found': True,
+            'error': 'No Telegram Cloud index is pinned in this chat yet. Upload a file first, '
+                     'or make sure the bot can pin messages in this chat.',
+        }
+    tg_file_id = doc.get('file_id')
+    if not tg_file_id:
+        return {'ok': False, 'error': 'The pinned index has no file id.'}
+    info = tg_get(token, 'getFile', params={'file_id': tg_file_id})
+    if not info.get('ok'):
+        return {'ok': False, 'error': info.get('error', 'could not resolve the pinned index on Telegram')}
+    file_path = info.get('result', {}).get('file_path')
+    if not file_path:
+        return {'ok': False, 'error': 'Telegram did not return a path for the pinned index.'}
+    url = f'https://api.telegram.org/file/bot{token}/{file_path}'
+    try:
+        resp = requests.get(url, timeout=120)
+    except requests.RequestException:
+        return {'ok': False, 'error': 'Could not download the pinned index from Telegram.'}
+    if resp.status_code >= 400:
+        return {'ok': False, 'error': 'Could not download the pinned index from Telegram.'}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {'ok': False, 'error': 'The pinned index on Telegram is not valid JSON.'}
+    if not isinstance(payload, dict) or payload.get('format') != INDEX_FORMAT:
+        return {'ok': False, 'error': 'The pinned message is not a Telegram Cloud index.'}
+    try:
+        version = int(payload.get('version') or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version < 1 or version > INDEX_VERSION:
+        return {'ok': False, 'error': 'The pinned index has an unsupported version.'}
+    return {
+        'ok': True,
+        'index': payload,
+        'chat_info': chat_info,
+        'pinned_message_id': pinned.get('message_id'),
+        'tg_file_id': tg_file_id,
+    }
+
+
+def _int_or_zero(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def restore_from_telegram(token, h, chat_id):
+    """Replace local metadata for a token with the pinned index from Telegram."""
+    found = fetch_pinned_index(token, chat_id)
+    if not found.get('ok'):
+        return found
+    payload = found['index']
+    idx_chat = str(payload.get('storage_chat_id') or '').strip()
+    if idx_chat and idx_chat != str(chat_id):
+        return {'ok': False, 'error': 'The pinned index belongs to a different chat.'}
+    raw_files = payload.get('files')
+    raw_folders = payload.get('folders')
+    if not isinstance(raw_files, list) or not isinstance(raw_folders, list):
+        return {'ok': False, 'error': 'The pinned index is corrupted (missing file list).'}
+
+    files = []
+    seen_ids = set()
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get('id') or '').strip()
+        name = clean_file_name(item.get('file_name'))
+        folder_path = clean_path(item.get('folder_path') or '')
+        if not fid or not name or folder_path is None or fid in seen_ids:
+            continue
+        manifest = item.get('chunk_manifest')
+        manifest = manifest if isinstance(manifest, list) else None
+        chunk_count = _int_or_zero(item.get('chunk_count'))
+        if manifest is not None:
+            manifest = [m for m in manifest if isinstance(m, dict) and m.get('telegram_file_id')]
+            manifest.sort(key=lambda m: _int_or_zero(m.get('chunk_index')))
+            chunk_count = len(manifest) or chunk_count
+        files.append({
+            'id': fid,
+            'file_name': name,
+            'folder_path': folder_path,
+            'file_id': str(item.get('file_id') or ''),
+            'file_size': _int_or_zero(item.get('file_size')),
+            'mime_type': str(item.get('mime_type') or 'application/octet-stream'),
+            'message_id': _int_or_zero(item.get('message_id')),
+            'chat_id': str(item.get('chat_id') or idx_chat or chat_id),
+            'uploaded_at': str(item.get('uploaded_at') or now_iso()),
+            'chunk_count': chunk_count,
+            'chunk_manifest': manifest,
+        })
+        seen_ids.add(fid)
+
+    folders = []
+    seen_paths = set()
+    for item in raw_folders:
+        path = clean_path(item.get('path') if isinstance(item, dict) else item)
+        if not path or path in seen_paths:
+            continue
+        created_at = item.get('created_at') if isinstance(item, dict) else None
+        folders.append({'path': path, 'created_at': str(created_at or now_iso())})
+        seen_paths.add(path)
+
+    chat_info = found.get('chat_info') or {}
+    chat_title = payload.get('chat_title') or chat_info.get('title') or chat_info.get('first_name')
+    bot_username = payload.get('bot_username')
+    pinned_id = found.get('pinned_message_id')
+    restored_at = now_iso()
+
+    conn = get_conn()
+    existing_cfg = conn.execute('SELECT * FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+    if existing_cfg:
+        conn.execute('''
+            UPDATE bot_config SET storage_chat_id=?, bot_username=COALESCE(?, bot_username),
+                chat_title=COALESCE(?, chat_title), index_message_id=?, index_file_id=?,
+                index_updated_at=?, updated_at=?
+            WHERE bot_token_hash=?
+        ''', (
+            str(chat_id), bot_username, chat_title,
+            str(pinned_id) if pinned_id else existing_cfg['index_message_id'],
+            str(found.get('tg_file_id') or '') or existing_cfg['index_file_id'],
+            str(payload.get('updated_at') or restored_at), restored_at, h,
+        ))
+    else:
+        conn.execute('''
+            INSERT INTO bot_config
+            (bot_token_hash, bot_username, storage_chat_id, chat_title, updated_at,
+             index_message_id, index_file_id, index_updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            h, bot_username, str(chat_id), chat_title, restored_at,
+            str(pinned_id) if pinned_id else None, str(found.get('tg_file_id') or ''),
+            str(payload.get('updated_at') or restored_at),
+        ))
+
+    conn.execute('''
+        DELETE FROM chunk_manifest WHERE file_id IN
+            (SELECT id FROM files WHERE bot_token_hash=?)
+    ''', (h,))
+    conn.execute('DELETE FROM files WHERE bot_token_hash=?', (h,))
+    # Drop any chunk rows orphaned by earlier deletions so they can't collide.
+    conn.execute('DELETE FROM chunk_manifest WHERE file_id NOT IN (SELECT id FROM files)')
+    conn.execute('DELETE FROM folders WHERE bot_token_hash=?', (h,))
+
+    for f in files:
+        manifest_json = json.dumps(f['chunk_manifest']) if f['chunk_manifest'] is not None else None
+        conn.execute('''
+            INSERT INTO files
+            (id, bot_token_hash, file_name, folder_path, file_id, file_size, mime_type,
+             message_id, chat_id, uploaded_at, chunk_count, chunk_manifest)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            f['id'], h, f['file_name'], f['folder_path'], f['file_id'], f['file_size'],
+            f['mime_type'], f['message_id'], f['chat_id'], f['uploaded_at'],
+            f['chunk_count'], manifest_json,
+        ))
+        if f['chunk_manifest']:
+            for m in f['chunk_manifest']:
+                conn.execute('''
+                    INSERT OR REPLACE INTO chunk_manifest
+                    (chunk_id, file_id, file_name, chunk_size, telegram_file_id,
+                     telegram_message_id, sha256, uploaded_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    _int_or_zero(m.get('chunk_index')), f['id'], f['file_name'],
+                    _int_or_zero(m.get('chunk_size')), str(m.get('telegram_file_id') or ''),
+                    _int_or_zero(m.get('telegram_message_id')), '', f['uploaded_at'],
+                ))
+    for folder in folders:
+        conn.execute(
+            'INSERT OR IGNORE INTO folders (bot_token_hash, path, created_at) VALUES (?, ?, ?)',
+            (h, folder['path'], folder['created_at']),
+        )
+    conn.commit()
+    conn.close()
+    return {
+        'ok': True,
+        'restored': {
+            'files': len(files),
+            'folders': len(folders),
+            'updated_at': payload.get('updated_at') or restored_at,
+        },
+        'chat_title': chat_title,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Frontend routes
 # ---------------------------------------------------------------------------
 @app.route('/')
@@ -444,19 +790,86 @@ def bot_select_chat():
     h = token_hash(token)
 
     conn = get_conn()
-    conn.execute('''
-        INSERT INTO bot_config (bot_token_hash, bot_username, storage_chat_id, chat_title, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(bot_token_hash) DO UPDATE SET
-            bot_username=excluded.bot_username,
-            storage_chat_id=excluded.storage_chat_id,
-            chat_title=COALESCE(excluded.chat_title, bot_config.chat_title),
-            updated_at=excluded.updated_at
-    ''', (h, bot_username, str(chat_id), chat_title, now_iso()))
+    existing = conn.execute('SELECT * FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+    same_chat = bool(existing and str(existing['storage_chat_id'] or '') == str(chat_id))
+    if existing:
+        conn.execute('''
+            UPDATE bot_config SET
+                bot_username=?, storage_chat_id=?, chat_title=?, updated_at=?,
+                index_message_id=?, index_file_id=?, index_updated_at=?
+            WHERE bot_token_hash=?
+        ''', (
+            bot_username, str(chat_id),
+            chat_title or (existing['chat_title'] if existing else None), now_iso(),
+            (existing['index_message_id'] if same_chat else None),
+            (existing['index_file_id'] if same_chat else None),
+            (existing['index_updated_at'] if same_chat else None),
+            h,
+        ))
+    else:
+        conn.execute('''
+            INSERT INTO bot_config (bot_token_hash, bot_username, storage_chat_id, chat_title, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (h, bot_username, str(chat_id), chat_title, now_iso()))
+    file_count = conn.execute('SELECT COUNT(*) AS n FROM files WHERE bot_token_hash=?', (h,)).fetchone()['n']
+    folder_count = conn.execute('SELECT COUNT(*) AS n FROM folders WHERE bot_token_hash=?', (h,)).fetchone()['n']
     conn.commit()
     conn.close()
 
-    return jsonify({'ok': True, 'bot_username': bot_username, 'storage_chat_id': chat_id, 'chat_title': chat_title})
+    restored = None
+    restore_error = None
+    if file_count == 0 and folder_count == 0:
+        # New backend / fresh metadata: recover the drive from the pinned index.
+        res = restore_from_telegram(token, h, str(chat_id))
+        if res.get('ok'):
+            restored = res.get('restored')
+            chat_title = res.get('chat_title') or chat_title
+        elif res.get('not_found'):
+            # First time this chat is used with the app: publish an index now.
+            _sync_index_best_effort(token, h)
+        else:
+            restore_error = res.get('error')
+            _sync_index_best_effort(token, h)
+    else:
+        # Existing local metadata is the source of truth; refresh Telegram's copy.
+        _sync_index_best_effort(token, h)
+
+    return jsonify({
+        'ok': True,
+        'bot_username': bot_username,
+        'storage_chat_id': chat_id,
+        'chat_title': chat_title,
+        'restored': restored,
+        'restore_error': restore_error,
+    })
+
+
+@app.route('/api/restore', methods=['POST'])
+def restore_drive():
+    data = request.get_json(silent=True) or {}
+    token = clean_token(data.get('token')) or get_token_from_request()
+    fmt_err = token_format_error(token)
+    if fmt_err:
+        return jsonify({'ok': False, 'error': fmt_err}), 400
+    h = token_hash(token)
+
+    chat_id = data.get('chat_id')
+    if not chat_id:
+        conn = get_conn()
+        cfg = conn.execute('SELECT storage_chat_id FROM bot_config WHERE bot_token_hash=?', (h,)).fetchone()
+        conn.close()
+        chat_id = cfg['storage_chat_id'] if cfg else None
+    if not chat_id:
+        return jsonify({
+            'ok': False,
+            'error': 'no storage chat selected. Open setup and choose a chat first'
+        }), 400
+
+    result = restore_from_telegram(token, h, str(chat_id))
+    if not result.get('ok'):
+        status = 404 if result.get('not_found') else 502
+        return jsonify({'ok': False, 'error': result.get('error', 'restore failed')}), status
+    return jsonify({'ok': True, 'restored': result.get('restored'), 'chat_title': result.get('chat_title')})
 
 
 @app.route('/api/bot/config', methods=['GET'])
@@ -496,20 +909,25 @@ def list_files():
     return jsonify({'ok': True, 'files': files, 'limit_mb': MAX_FILE_SIZE // (1024 * 1024)})
 
 
-def _cleanup_chunk_upload(key):
-    """Remove temporary files and in-memory state for a chunked upload."""
+def _cleanup_chunk_upload(key, token=None, delete_remote=False):
+    """Drop in-memory state for a chunked upload (optionally deleting sent chunks)."""
     state = chunk_state.pop(key, None)
-    if state and state.get('tmp_dir'):
-        shutil.rmtree(state['tmp_dir'], ignore_errors=True)
+    if state and delete_remote and token:
+        chat_id = state.get('chat_id')
+        for sent in state.get('manifest', []):
+            msg_id = sent.get('telegram_message_id')
+            if chat_id and msg_id:
+                tg_post(token, 'deleteMessage', data={'chat_id': chat_id, 'message_id': msg_id})
 
 
 def _handle_chunked_upload(token):
     """Handle one chunk of a chunked upload (`POST /api/upload?split=1`).
 
-    Chunks are stored on disk and, when the last chunk arrives, each chunk is
-    uploaded to Telegram as a separate document (Bot API's 50 MB limit applies
-    to the whole file). The resulting manifest is stored as JSON in
-    files.chunk_manifest so downloads can reassemble the file in order.
+    Each 4 MiB chunk is sent to Telegram immediately as its own document, so
+    files larger than Telegram's 50 MB single-document upload limit (and its
+    20 MB getFile download limit) work without buffering the whole file. When
+    the final chunk arrives the manifest is committed to local metadata and
+    the pinned Telegram index is refreshed.
     """
     h = token_hash(token)
     file_obj = request.files.get('file')
@@ -530,7 +948,7 @@ def _handle_chunked_upload(token):
     if total_size > MAX_FILE_SIZE:
         return jsonify({
             'ok': False,
-            'error': f'file too large. Telegram Bot API document limit is {MAX_FILE_SIZE // (1024 * 1024)} MB'
+            'error': f'file too large. Maximum file size is {MAX_FILE_SIZE // (1024 * 1024)} MB'
         }), 413
 
     expected_chunks = max(1, math.ceil(total_size / CHUNK_SIZE)) if total_size else 1
@@ -552,6 +970,10 @@ def _handle_chunked_upload(token):
         return jsonify({'ok': False, 'error': 'valid upload/file id required'}), 400
     key = f'{h}:{upload_id}'
 
+    # Idempotent retry of an already-finalized upload (e.g. response was lost).
+    if key in chunk_done:
+        return jsonify(chunk_done[key])
+
     folder_path = clean_path(request.form.get('folder_path', ''))
     if folder_path is None:
         return jsonify({'ok': False, 'error': 'invalid folder path'}), 400
@@ -563,159 +985,142 @@ def _handle_chunked_upload(token):
                 'ok': False,
                 'error': 'upload session not found; send chunk_index 0 first'
             }), 400
-        tmp_dir = os.path.join(tempfile.gettempdir(), 'telegram_chunks_' + uuid.uuid4().hex)
-        os.makedirs(tmp_dir, exist_ok=True)
-        state = {
-            'tmp_dir': tmp_dir,
-            'expected_next': 0,
-            'file_name': file_name,
-            'total_size': total_size,
-            'expected_chunks': chunk_count,
-            'mime_type': file_obj.mimetype or request.form.get('mime_type') or 'application/octet-stream',
-            'folder_path': folder_path,
-        }
-        chunk_state[key] = state
-
-    # The upload metadata must stay consistent across chunks.
-    if state['expected_chunks'] != chunk_count or state['total_size'] != total_size:
-        return jsonify({'ok': False, 'error': 'upload metadata changed mid-upload'}), 400
-    if idx != state['expected_next']:
-        return jsonify({
-            'ok': False,
-            'error': f"chunk index out of order (expected {state['expected_next']}, got {idx})"
-        }), 400
-
-    chunk_data = file_obj.read()
-    if len(chunk_data) > CHUNK_SIZE:
-        _cleanup_chunk_upload(key)
-        return jsonify({'ok': False, 'error': 'chunk too large'}), 413
-    chunk_path = os.path.join(state['tmp_dir'], f'chunk_{idx}.bin')
-    with open(chunk_path, 'wb') as f:
-        f.write(chunk_data)
-    state['expected_next'] = idx + 1
-
-    if state['expected_next'] < chunk_count:
-        return jsonify({'ok': True, 'done': False, 'chunk_index': idx})
-
-    # ---- Final chunk received: upload all chunks to Telegram ----
-    try:
         conn = get_conn()
         cfg = conn.execute(
             'SELECT storage_chat_id FROM bot_config WHERE bot_token_hash=?', (h,)
         ).fetchone()
         conn.close()
-        if not cfg:
-            _cleanup_chunk_upload(key)
+        if not cfg or not cfg['storage_chat_id']:
             return jsonify({
                 'ok': False,
                 'error': 'no storage chat selected. Open setup and choose a chat first'
             }), 400
-        chat_id = cfg['storage_chat_id']
+        state = {
+            'chat_id': str(cfg['storage_chat_id']),
+            'expected_next': 0,
+            'file_name': file_name,
+            'total_size': total_size,
+            'expected_chunks': chunk_count,
+            'mime_type': request.form.get('mime_type') or file_obj.mimetype or 'application/octet-stream',
+            'folder_path': folder_path,
+            'manifest': [],
+        }
+        chunk_state[key] = state
 
-        chunk_paths = [os.path.join(state['tmp_dir'], f'chunk_{i}.bin') for i in range(chunk_count)]
-        if any(not os.path.exists(cp) for cp in chunk_paths):
-            _cleanup_chunk_upload(key)
-            return jsonify({'ok': False, 'error': 'missing chunk data'}), 400
-        actual_size = sum(os.path.getsize(cp) for cp in chunk_paths)
-        if actual_size != total_size:
-            _cleanup_chunk_upload(key)
+    # The upload metadata must stay consistent across chunks.
+    if (state['expected_chunks'] != chunk_count or state['total_size'] != total_size
+            or state['file_name'] != file_name or state['folder_path'] != folder_path):
+        return jsonify({'ok': False, 'error': 'upload metadata changed mid-upload'}), 400
+
+    existing_entry = next(
+        (m for m in state['manifest'] if m.get('chunk_index') == idx), None
+    )
+    if existing_entry is None:
+        if idx != state['expected_next']:
             return jsonify({
                 'ok': False,
-                'error': f'upload size mismatch (expected {total_size}, received {actual_size})'
+                'error': f"chunk index out of order (expected {state['expected_next']}, got {idx})"
+            }), 400
+        chunk_data = file_obj.read()
+        if len(chunk_data) > CHUNK_SIZE:
+            _cleanup_chunk_upload(key, token, delete_remote=True)
+            return jsonify({'ok': False, 'error': 'chunk too large'}), 413
+        expected_len = max(0, min(CHUNK_SIZE, total_size - idx * CHUNK_SIZE))
+        if len(chunk_data) != expected_len:
+            return jsonify({
+                'ok': False,
+                'error': f'chunk size mismatch (expected {expected_len} bytes, got {len(chunk_data)})'
             }), 400
 
-        mime_type = state['mime_type']
-        manifest = []
-        for i, cp in enumerate(chunk_paths):
-            with open(cp, 'rb') as f:
-                data = f.read()
-            caption = (f'{file_name} part {i + 1}/{chunk_count}'
-                       if chunk_count > 1 else file_name)
-            result = tg_post(
-                token,
-                'sendDocument',
-                data={'chat_id': chat_id, 'caption': caption},
-                files={'document': (file_name, data, mime_type)},
-            )
-            if not result.get('ok'):
-                # Best-effort cleanup of chunks already sent to Telegram.
-                for sent in manifest:
-                    tg_post(token, 'deleteMessage', data={
-                        'chat_id': chat_id,
-                        'message_id': sent['telegram_message_id'],
-                    })
-                _cleanup_chunk_upload(key)
-                return jsonify({
-                    'ok': False,
-                    'error': f"telegram upload failed: {result.get('error', 'unknown telegram error')}"
-                }), 502
-            doc = result.get('result', {}).get('document', {})
-            message = result.get('result', {})
-            if not doc.get('file_id'):
-                for sent in manifest:
-                    tg_post(token, 'deleteMessage', data={
-                        'chat_id': chat_id,
-                        'message_id': sent['telegram_message_id'],
-                    })
-                _cleanup_chunk_upload(key)
-                return jsonify({'ok': False, 'error': 'telegram did not return a document file_id'}), 502
-            manifest.append({
-                'chunk_index': i,
-                'telegram_file_id': doc.get('file_id'),
-                'telegram_message_id': message.get('message_id'),
-                'chunk_size': doc.get('file_size', len(data)),
-            })
-
-        file_internal_id = str(uuid.uuid4())
-        uploaded_at = now_iso()
-        conn = get_conn()
-        if folder_path:
-            conn.execute(
-                'INSERT OR IGNORE INTO folders (bot_token_hash, path, created_at) VALUES (?, ?, ?)',
-                (h, folder_path, uploaded_at),
-            )
-        conn.execute('''
-            INSERT INTO files
-            (id, bot_token_hash, file_name, folder_path, file_id, file_size, mime_type,
-             message_id, chat_id, uploaded_at, chunk_count, chunk_manifest)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            file_internal_id, h, file_name, folder_path, '', total_size, mime_type,
-            0, chat_id, uploaded_at, len(manifest), json.dumps(manifest),
-        ))
-        for m in manifest:
-            conn.execute('''
-                INSERT OR REPLACE INTO chunk_manifest
-                (chunk_id, file_id, file_name, chunk_size, telegram_file_id,
-                 telegram_message_id, sha256, uploaded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                m['chunk_index'], file_internal_id, file_name,
-                m['chunk_size'], m['telegram_file_id'],
-                m['telegram_message_id'], '', uploaded_at,
-            ))
-        conn.commit()
-        conn.close()
-        _cleanup_chunk_upload(key)
-
-        return jsonify({
-            'ok': True,
-            'done': True,
-            'file': {
-                'id': file_internal_id,
-                'file_name': file_name,
-                'folder_path': folder_path,
-                'file_size': total_size,
-                'mime_type': mime_type,
-                'telegram_file_id': '',
-                'uploaded_at': uploaded_at,
-                'chunked': True,
-                'chunk_count': len(manifest),
-            }
+        caption = (f'{file_name} part {idx + 1}/{chunk_count}'
+                   if chunk_count > 1 else file_name)
+        result = tg_post(
+            token,
+            'sendDocument',
+            data={'chat_id': state['chat_id'], 'caption': caption},
+            files={'document': (file_name, chunk_data, state['mime_type'])},
+        )
+        if not result.get('ok'):
+            return jsonify({
+                'ok': False,
+                'error': f"telegram upload failed: {result.get('error', 'unknown telegram error')}"
+            }), 502
+        doc = result.get('result', {}).get('document', {})
+        message = result.get('result', {})
+        if not doc.get('file_id'):
+            return jsonify({'ok': False, 'error': 'telegram did not return a document file_id'}), 502
+        state['manifest'].append({
+            'chunk_index': idx,
+            'telegram_file_id': doc.get('file_id'),
+            'telegram_message_id': message.get('message_id'),
+            'chunk_size': doc.get('file_size', len(chunk_data)),
         })
-    except Exception:
-        _cleanup_chunk_upload(key)
-        raise
+        state['expected_next'] = idx + 1
+
+    if idx < chunk_count - 1:
+        return jsonify({'ok': True, 'done': False, 'chunk_index': idx})
+
+    # ---- Final chunk: verify manifest and commit metadata ----
+    manifest = sorted(state['manifest'], key=lambda m: m.get('chunk_index', 0))
+    if (len(manifest) != chunk_count
+            or [m.get('chunk_index') for m in manifest] != list(range(chunk_count))):
+        _cleanup_chunk_upload(key, token, delete_remote=True)
+        return jsonify({'ok': False, 'error': 'upload incomplete: missing chunks'}), 400
+
+    mime_type = state['mime_type']
+    file_internal_id = str(uuid.uuid4())
+    uploaded_at = now_iso()
+    chat_id = state['chat_id']
+    conn = get_conn()
+    if folder_path:
+        conn.execute(
+            'INSERT OR IGNORE INTO folders (bot_token_hash, path, created_at) VALUES (?, ?, ?)',
+            (h, folder_path, uploaded_at),
+        )
+    conn.execute('''
+        INSERT INTO files
+        (id, bot_token_hash, file_name, folder_path, file_id, file_size, mime_type,
+         message_id, chat_id, uploaded_at, chunk_count, chunk_manifest)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        file_internal_id, h, file_name, folder_path, '', total_size, mime_type,
+        0, chat_id, uploaded_at, len(manifest), json.dumps(manifest),
+    ))
+    for m in manifest:
+        conn.execute('''
+            INSERT OR REPLACE INTO chunk_manifest
+            (chunk_id, file_id, file_name, chunk_size, telegram_file_id,
+             telegram_message_id, sha256, uploaded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            m['chunk_index'], file_internal_id, file_name,
+            m['chunk_size'], m['telegram_file_id'],
+            m['telegram_message_id'], '', uploaded_at,
+        ))
+    conn.commit()
+    conn.close()
+    _cleanup_chunk_upload(key)
+    _sync_index_best_effort(token, h)
+
+    response = {
+        'ok': True,
+        'done': True,
+        'file': {
+            'id': file_internal_id,
+            'file_name': file_name,
+            'folder_path': folder_path,
+            'file_size': total_size,
+            'mime_type': mime_type,
+            'telegram_file_id': '',
+            'uploaded_at': uploaded_at,
+            'chunked': True,
+            'chunk_count': len(manifest),
+        }
+    }
+    if len(chunk_done) > 500:
+        chunk_done.clear()
+    chunk_done[key] = response
+    return jsonify(response)
 
 
 @app.route('/api/upload', methods=['POST'])
@@ -747,10 +1152,11 @@ def upload():
     file_obj.seek(0, os.SEEK_END)
     size = file_obj.tell()
     file_obj.seek(0)
-    if size > MAX_FILE_SIZE:
+    if size > SINGLE_UPLOAD_MAX:
         return jsonify({
             'ok': False,
-            'error': f'file too large. Telegram Bot API document limit is {MAX_FILE_SIZE // (1024 * 1024)} MB'
+            'error': (f'file too large for a single upload (max {SINGLE_UPLOAD_MAX // (1024 * 1024)} MB). '
+                      'Large files must use the chunked upload endpoint (/api/upload?split=1).')
         }), 413
 
     filename = clean_file_name(file_obj.filename)
@@ -796,6 +1202,7 @@ def upload():
     ))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
 
     return jsonify({
         'ok': True,
@@ -868,6 +1275,7 @@ def create_folder():
                  (h, path, now_iso()))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
     return jsonify({'ok': True, 'folder': {'path': path}})
 
 
@@ -905,6 +1313,7 @@ def delete_folder():
         conn.execute('DELETE FROM folders WHERE bot_token_hash=? AND path=?', (h, p))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
     return jsonify({'ok': True, 'deleted_files': len(files_under), 'deleted_folders': len(folders_under)})
 
 
@@ -951,6 +1360,7 @@ def rename_folder():
                  (h, new_path, now_iso()))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
     return jsonify({'ok': True, 'old_path': old_path, 'new_path': new_path})
 
 
@@ -977,6 +1387,7 @@ def move_file():
     conn.execute('UPDATE files SET folder_path=? WHERE id=?', (folder_path, file_id))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
     return jsonify({'ok': True, 'id': file_id, 'folder_path': folder_path})
 
 
@@ -1017,6 +1428,7 @@ def rename_file():
         elif message_id:
             tg_post(token, 'editMessageCaption',
                     data={'chat_id': chat_id, 'message_id': message_id, 'caption': new_name})
+    _sync_index_best_effort(token, h)
     return jsonify({'ok': True, 'id': file_id, 'file_name': new_name})
 
 
@@ -1104,6 +1516,7 @@ def delete_file(file_internal_id):
     conn.execute('DELETE FROM files WHERE id=?', (file_internal_id,))
     conn.commit()
     conn.close()
+    _sync_index_best_effort(token, h)
 
     return jsonify({'ok': True})
 

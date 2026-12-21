@@ -38,7 +38,9 @@ const els = {
 const SESSION_KEY = 'telegram-cloud-session-v1';
 const VIEW_KEY = 'tg-view-mode-v2';
 const THEME_KEY = 'tg-theme-pref';
-const MAX_MB = 50;
+const MAX_MB = 2048;
+// Telegram Bot API single-document limit; larger files use chunked uploads.
+const SINGLE_UPLOAD_LIMIT = 50 * 1024 * 1024;
 
 const state = {
   token: '', bot: null, storageChatId: null, storageChatTitle: null,
@@ -120,6 +122,7 @@ const ICONS = {
   eye: '<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="3"/>',
   logout: '<path d="M15 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3M10 8l-4 4 4 4M6 12h11"/>',
   info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.5h.01"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/>',
 };
 const icon = (name, cls = 'size-5') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -270,6 +273,11 @@ async function backendDeleteFile(id) {
   if (IS_GAS) return gasCall('files.delete', { id });
   return flaskJson(`/api/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
+async function backendRestore(chatId = null) {
+  const extra = chatId ? { chat_id: String(chatId) } : {};
+  if (IS_GAS) return gasCall('bot.restore', extra);
+  return flaskJson('/api/restore', jsonBody('POST', authBody(extra)));
+}
 
 function b64ToBytes(b64) {
   const bin = atob(String(b64 || '').replace(/\s+/g, ''));
@@ -411,8 +419,15 @@ els.btnSetup.addEventListener('click', async () => {
   try {
     const json = await backendSelectChat(chatId, chatTitle);
     if (!json.ok) return setupError(json.error || 'Could not open Drive.');
-    state.storageChatId = chatId; state.storageChatTitle = chatTitle; saveSession();
+    state.storageChatId = chatId;
+    state.storageChatTitle = json.chat_title || chatTitle; saveSession();
     enterApp(); await loadData();
+    if (json.restored && (json.restored.files || json.restored.folders)) {
+      const r = json.restored;
+      toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'} from Telegram`);
+    } else if (json.restore_error) {
+      toast(json.restore_error, 7000);
+    }
   } catch (e) { setupError('Network problem. Please try again.'); }
   finally { setBusy(els.btnSetup, false); }
 });
@@ -695,10 +710,23 @@ function showNewMenu(anchor) {
 }
 els.btnNew.addEventListener('click', (e) => { closeSidebar(); showNewMenu(els.btnNew); });
 els.mNavNew.addEventListener('click', (e) => showNewMenu(e.currentTarget));
+async function syncFromTelegram() {
+  if (!state.token) return;
+  toast('Restoring from Telegram…', 2500);
+  try {
+    const json = await backendRestore(state.storageChatId);
+    if (!json.ok) { toast(json.error || 'Could not restore from Telegram.', 7000); return; }
+    if (json.chat_title) { state.storageChatTitle = json.chat_title; saveSession(); }
+    await loadData();
+    const r = json.restored || { files: 0, folders: 0 };
+    toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'}`);
+  } catch (e) { toast(e.message || 'Could not restore from Telegram.', 7000); }
+}
 els.btnAccount.addEventListener('click', (e) => {
   const botLine = state.bot ? `${state.bot.first_name || state.bot.username || 'Bot'}${state.storageChatTitle ? ` · ${state.storageChatTitle}` : ''}` : 'Telegram bot';
   openMenu(e.currentTarget, [
     { header: esc(botLine) },
+    { iconName: 'refresh', label: 'Restore from Telegram', action: () => syncFromTelegram() },
     { iconName: 'logout', label: 'Log out', action: () => els.btnLogout.click() },
   ]);
 });
@@ -905,8 +933,53 @@ async function uploadOneGas(file, folderPath) {
   finishUploadRow(file, true, 'Done');
   return true;
 }
+function uploadChunkFlask(chunk, meta) {
+  return new Promise((resolve) => {
+    const fd = new FormData();
+    fd.append('token', state.token);
+    fd.append('file', chunk, meta.fileName || 'chunk');
+    fd.append('upload_id', meta.uploadId);
+    fd.append('file_name', meta.fileName);
+    fd.append('file_size', String(meta.fileSize));
+    fd.append('chunk_index', String(meta.index));
+    fd.append('chunk_count', String(meta.chunkCount));
+    fd.append('folder_path', meta.folderPath || '');
+    fd.append('mime_type', meta.mimeType);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?split=1');
+    xhr.setRequestHeader('X-Bot-Token', state.token);
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const done = meta.index + (e.loaded / e.total);
+      updateUploadRow(meta.file, Math.round((done / meta.chunkCount) * 100));
+    };
+    xhr.onload = () => {
+      let json = {}; try { json = JSON.parse(xhr.responseText); } catch (err) {}
+      resolve(json);
+    };
+    xhr.onerror = () => resolve({ ok: false, error: 'Network problem' });
+    xhr.send(fd);
+  });
+}
+async function uploadOneFlaskChunked(file, folderPath) {
+  const chunkCount = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const uploadId = makeUploadId();
+  const mimeType = file.type || 'application/octet-stream';
+  for (let i = 0; i < chunkCount; i++) {
+    const chunk = file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE));
+    const json = await uploadChunkFlask(chunk, {
+      file, fileName: file.name, uploadId, fileSize: file.size,
+      index: i, chunkCount, folderPath, mimeType,
+    });
+    if (!json.ok) { finishUploadRow(file, false, json.error || 'Upload failed'); return false; }
+    updateUploadRow(file, Math.round(((i + 1) / chunkCount) * 100));
+  }
+  finishUploadRow(file, true, 'Done');
+  return true;
+}
 function uploadOne(file, folderPath) {
   if (IS_GAS) return uploadOneGas(file, folderPath);
+  if (file.size > SINGLE_UPLOAD_LIMIT) return uploadOneFlaskChunked(file, folderPath);
   return new Promise((resolve) => {
     const fd = new FormData();
     fd.append('token', state.token); fd.append('file', file); fd.append('folder_path', folderPath || '');

@@ -38,28 +38,52 @@ keep serving the old code.
 
 - A Google Spreadsheet named **Telegram Cloud Metadata** in your Drive with
   sheets `bot_config`, `files`, and `folders`. Its id is stored in the script's
-  Properties as `SPREADSHEET_ID`. Deleting the spreadsheet loses the metadata
-  (files remain in Telegram). To start fresh, create a new spreadsheet or
-  remove the `SPREADSHEET_ID` script property.
-- Metadata is namespaced by `sha256(bot token)`. **The bot token itself is
-  never stored** by the script — only its hash.
+  Properties as `SPREADSHEET_ID`. Each bot token's metadata is isolated by
+  `sha256(bot token)`, so anyone can use the same deployment with their own
+  token. **The bot token itself is never stored** — only its hash.
+- A pinned JSON index document (`telegram-cloud-index.json`) in each storage
+  chat, updated after every metadata change. If the spreadsheet is lost (or
+  you log in with the same bot token against a fresh deployment), the backend
+  can rebuild metadata from this pinned document. Deleting the spreadsheet no
+  longer loses your drive as long as the pinned index message remains in the
+  chat: just log in again and choose the chat. To start completely fresh,
+  remove the `SPREADSHEET_ID` script property (and unpin/delete the old index
+  message if you don't want a restore).
 
-## How uploads/downloads work
+## How uploads/downloads/restore work
 
-- Apps Script has request/response size limits, so uploads are sent in
-  **4 MiB chunks** (`files.upload`). Each chunk is uploaded to Telegram as a
-  separate document; the manifest is kept in Apps Script's cache until the
-  final chunk commits a row to the `files` sheet.
+- Apps Script has request/response size limits and Telegram's Bot API allows
+  at most 50 MB per uploaded document / 20 MB per `getFile` download, so
+  uploads are sent in **4 MiB chunks** (`files.upload`). Each chunk is uploaded
+  to Telegram as a separate document; the manifest is kept in Apps Script's
+  cache until the final chunk commits a row to the `files` sheet. Logical
+  files up to **2 GB** (512 chunks) are supported; the manifest maps every
+  chunk's Telegram `file_id`.
 - Downloads (`files.download`) return base64 data. Chunked files are fetched
   one chunk per request (`part=0..chunk_count-1`) and reassembled into a Blob
   in the browser, so the bot token never appears in a file URL.
-- The same 50 MB Telegram Bot API document limit is enforced overall.
+- After each metadata change the backend sends `telegram-cloud-index.json` to
+  the storage chat, pins it (`pinChatMessage`), and deletes the previous index
+  message. `bot.restore` reads the pinned message via `getChat` + `getFile`
+  and replaces that token's `files`/`folders` metadata.
+- Selecting a chat on a backend with no local metadata automatically attempts
+  a restore. You can also trigger it from the app's account menu →
+  **Restore from Telegram**.
+- Pinning works automatically in private chats; in groups/channels the bot
+  must be an admin with pin rights. If pinning fails, uploads/other actions
+  still succeed and metadata stays in the spreadsheet, but restore from a
+  fresh backend is unavailable until the bot can pin.
+- When logging in against a fresh backend, `getUpdates` only lists chats with
+  recent activity (~24h). If your chat isn't listed, send `/start` to the bot
+  (or a message in the group) and tap **Refresh**.
 
 ## Limits / notes
 
 - Apps Script quotas apply (6-minute execution limit per request, daily URL
-  Fetch quota). Because each request handles a single chunk, a 50 MB upload
-  takes 13 requests.
+  Fetch quota). Because each request handles a single chunk, a 2 GB upload
+  takes 512 requests; 50 MB is 13 requests.
+- The pinned index is a single JSON document, so it must fit within Telegram's
+  20 MB `getFile` limit (thousands of files with manifests).
 - Keep the deployment access set to **Anyone**; otherwise the browser cannot
   reach it from GitHub Pages.
 - Unused/quota errors are returned as `{ "ok": false, "error": "..." }` with
@@ -85,5 +109,5 @@ Then copy the printed deployment URL ending in `/exec` into `public/config.js`.
 curl -L -X POST "$WEB_APP_URL" \
   -H 'Content-Type: text/plain;charset=utf-8' \
   --data '{"action":"ping"}'
-# {"ok":true,"service":"telegram-cloud","version":"1.0.0"}
+# {"ok":true,"service":"telegram-cloud","version":"1.1.0"}
 ```

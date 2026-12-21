@@ -10,7 +10,7 @@
  *   Body (text/plain JSON): { "action": "<name>", "token": "...", ... }
  *
  * Supported actions:
- *   bot.validate, bot.chats, bot.select-chat, bot.config,
+ *   bot.validate, bot.chats, bot.select-chat, bot.config, bot.restore,
  *   files.list, files.upload, files.download, files.delete,
  *   files.rename, files.move,
  *   folders.list, folders.create, folders.delete, folders.rename
@@ -21,22 +21,32 @@
  *     in Script Properties as SPREADSHEET_ID) stores metadata in the sheets
  *     `bot_config`, `files` and `folders`.
  *   - Chunked uploads are sent one 4 MiB chunk per request (as separate
- *     Telegram documents); an in-flight manifest lives in CacheService until
- *     the final chunk is committed to the `files` sheet.
+ *     Telegram documents, so files up to 2 GB work around Telegram's 50 MB
+ *     sendDocument / 20 MB getFile limits); an in-flight manifest lives in
+ *     CacheService until the final chunk is committed to the `files` sheet.
+ *   - After every metadata change a JSON index document
+ *     (telegram-cloud-index.json) is sent to the storage chat and pinned.
+ *     bot.restore rebuilds the Sheets metadata from that pinned document
+ *     when the same bot token is used on a fresh backend/device.
  *
  * The bot token is never stored — only its SHA-256 hash namespaces metadata.
  */
 
 var TELEGRAM_API_BASE = 'https://api.telegram.org/bot{token}/{method}';
-var MAX_FILE_SIZE = 50 * 1024 * 1024;   // Telegram Bot API document limit
-var CHUNK_SIZE = 4 * 1024 * 1024;       // 4 MiB per chunk request
+var MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024;  // 2 GB (files are split into 4 MiB chunks)
+var CHUNK_SIZE = 4 * 1024 * 1024;             // 4 MiB per chunk request
 var MAX_CHUNKS = Math.ceil(MAX_FILE_SIZE / CHUNK_SIZE);
 var SPREADSHEET_PROP = 'SPREADSHEET_ID';
 var UPLOAD_CACHE_TTL = 21600;           // 6 hours (CacheService maximum)
 var DONE_CACHE_TTL = 600;               // remember completed uploads for retries
+var INDEX_FILE_NAME = 'telegram-cloud-index.json';
+var INDEX_CAPTION_MARKER = 'Telegram Cloud index';
+var INDEX_FORMAT = 'telegram-cloud-index';
+var INDEX_VERSION = 1;
 
 var SHEETS = {
-  bot_config: ['bot_token_hash', 'bot_username', 'storage_chat_id', 'chat_title', 'updated_at'],
+  bot_config: ['bot_token_hash', 'bot_username', 'storage_chat_id', 'chat_title', 'updated_at',
+               'index_message_id', 'index_file_id', 'index_updated_at'],
   files: ['id', 'bot_token_hash', 'file_name', 'folder_path', 'file_id', 'file_size',
           'mime_type', 'message_id', 'chat_id', 'uploaded_at', 'chunk_count', 'chunk_manifest'],
   folders: ['bot_token_hash', 'path', 'created_at']
@@ -52,7 +62,7 @@ var TOKEN_SEARCH_RE = /\d{5,16}:[A-Za-z0-9_-]{20,}/;
 function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) || '';
   if (!action || action === 'ping') {
-    return jsonOut_({ ok: true, service: 'telegram-cloud', version: '1.0.0' });
+    return jsonOut_({ ok: true, service: 'telegram-cloud', version: '1.1.0' });
   }
   return jsonOut_({ ok: false, error: 'Use POST with a JSON body: {"action": "..."}' });
 }
@@ -70,7 +80,7 @@ function doPost(e) {
 function dispatch_(action, body) {
   switch (action) {
     case 'ping':
-      return { ok: true, service: 'telegram-cloud', version: '1.0.0' };
+      return { ok: true, service: 'telegram-cloud', version: '1.1.0' };
     case 'bot.validate':
       return handleBotValidate_(body);
     case 'bot.chats':
@@ -79,6 +89,8 @@ function dispatch_(action, body) {
       return handleBotSelectChat_(body);
     case 'bot.config':
       return handleBotConfig_(body);
+    case 'bot.restore':
+      return handleBotRestore_(body);
     case 'files.list':
       return handleFilesList_(body);
     case 'files.upload':
@@ -371,6 +383,19 @@ function appendRow_(name, obj) {
   sheet.appendRow(values);
 }
 
+function appendRows_(name, objs) {
+  if (!objs || !objs.length) return;
+  var headers = SHEETS[name];
+  var sheet = ensureSheet_(getSpreadsheet_(), name, headers);
+  var values = objs.map(function (obj) {
+    return headers.map(function (h) {
+      var v = obj[h];
+      return (v === undefined || v === null) ? '' : v;
+    });
+  });
+  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+}
+
 function updateRow_(sheet, headers, rowIndex, obj) {
   var values = headers.map(function (h) {
     var v = obj[h];
@@ -495,29 +520,62 @@ function handleBotSelectChat_(body) {
   if (!me.ok) return { ok: false, error: me.error || 'invalid token' };
   var botUsername = (me.result && me.result.username) || '';
   var h = tokenHash_(token);
-  return withLock_(function () {
+
+  var outcome = withLock_(function () {
     var t = readTable_('bot_config');
     var existing = null;
     for (var i = 0; i < t.rows.length; i++) {
       if (String(t.rows[i].bot_token_hash) === h) { existing = t.rows[i]; break; }
     }
     var title = chatTitle || (existing ? existing.chat_title : '');
+    var sameChat = !!(existing && String(existing.storage_chat_id || '') === String(chatId));
     var rec = {
       bot_token_hash: h,
       bot_username: botUsername,
       storage_chat_id: String(chatId),
       chat_title: title,
-      updated_at: nowIso_()
+      updated_at: nowIso_(),
+      index_message_id: sameChat ? (existing.index_message_id || '') : '',
+      index_file_id: sameChat ? (existing.index_file_id || '') : '',
+      index_updated_at: sameChat ? (existing.index_updated_at || '') : ''
     };
     if (existing) updateRow_(t.sheet, t.headers, existing._row, rec);
     else appendRow_('bot_config', rec);
-    return {
-      ok: true,
-      bot_username: botUsername,
-      storage_chat_id: String(chatId),
-      chat_title: title || null
-    };
+    var filesCount = readTable_('files').rows.filter(function (r) {
+      return String(r.bot_token_hash) === h;
+    }).length;
+    var foldersCount = readTable_('folders').rows.filter(function (r) {
+      return String(r.bot_token_hash) === h;
+    }).length;
+    return { title: title, localEmpty: filesCount === 0 && foldersCount === 0 };
   });
+
+  var restored = null;
+  var restoreError = null;
+  var finalTitle = outcome.title;
+  if (outcome.localEmpty) {
+    var res = restoreFromTelegram_(token, h, String(chatId));
+    if (res.ok) {
+      restored = res.restored;
+      finalTitle = res.chat_title || finalTitle;
+    } else if (res.not_found) {
+      syncIndexBestEffort_(token, h, String(chatId));
+    } else {
+      restoreError = res.error;
+      syncIndexBestEffort_(token, h, String(chatId));
+    }
+  } else {
+    syncIndexBestEffort_(token, h, String(chatId));
+  }
+
+  return {
+    ok: true,
+    bot_username: botUsername,
+    storage_chat_id: String(chatId),
+    chat_title: finalTitle || null,
+    restored: restored,
+    restore_error: restoreError
+  };
 }
 
 function handleBotConfig_(body) {
@@ -530,6 +588,284 @@ function handleBotConfig_(body) {
     bot_username: row.bot_username || null,
     storage_chat_id: String(row.storage_chat_id || ''),
     chat_title: row.chat_title || null
+  };
+}
+
+function handleBotRestore_(body) {
+  var auth = requireToken_(body);
+  if (auth.error) return { ok: false, error: auth.error };
+  var token = auth.token;
+  var h = tokenHash_(token);
+  var chatId = body.chat_id ? String(body.chat_id) : '';
+  if (!chatId) {
+    var cfg = findConfig_(h);
+    chatId = cfg && cfg.storage_chat_id ? String(cfg.storage_chat_id) : '';
+  }
+  if (!chatId) {
+    return { ok: false, error: 'no storage chat selected. Open setup and choose a chat first' };
+  }
+  var res = restoreFromTelegram_(token, h, chatId);
+  if (!res.ok) return res;
+  return { ok: true, restored: res.restored, chat_title: res.chat_title };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Telegram-backed metadata index (restore on a new device / fresh backend)  */
+/* ------------------------------------------------------------------------- */
+
+function buildIndexPayload_(h) {
+  var cfg = findConfig_(h);
+  var filesTable = readTable_('files');
+  var foldersTable = readTable_('folders');
+  var files = filesTable.rows
+    .filter(function (r) { return String(r.bot_token_hash) === h; })
+    .map(function (r) {
+      var manifest = manifestOfRow_(r);
+      return {
+        id: String(r.id || ''),
+        file_name: String(r.file_name || ''),
+        folder_path: String(r.folder_path || ''),
+        file_id: String(r.file_id || ''),
+        file_size: Number(r.file_size) || 0,
+        mime_type: String(r.mime_type || 'application/octet-stream'),
+        message_id: Number(r.message_id) || 0,
+        chat_id: String(r.chat_id || ''),
+        uploaded_at: String(r.uploaded_at || ''),
+        chunk_count: Number(r.chunk_count) || 0,
+        chunk_manifest: manifest.length ? manifest : null
+      };
+    })
+    .sort(function (a, b) { return String(a.uploaded_at).localeCompare(String(b.uploaded_at)); });
+  var folders = foldersTable.rows
+    .filter(function (r) { return String(r.bot_token_hash) === h; })
+    .map(function (r) { return { path: String(r.path || ''), created_at: String(r.created_at || '') }; })
+    .sort(function (a, b) { return String(a.path).localeCompare(String(b.path)); });
+  return {
+    format: INDEX_FORMAT,
+    version: INDEX_VERSION,
+    bot_username: (cfg && cfg.bot_username) || null,
+    chat_title: (cfg && cfg.chat_title) || null,
+    storage_chat_id: (cfg && cfg.storage_chat_id) ? String(cfg.storage_chat_id) : '',
+    updated_at: nowIso_(),
+    files: files,
+    folders: folders
+  };
+}
+
+function syncIndex_(token, h, chatId) {
+  h = h || tokenHash_(token);
+  var cfg = findConfig_(h);
+  if (!cfg) return { ok: false, error: 'no storage chat selected' };
+  var targetChat = String(chatId || cfg.storage_chat_id || '').trim();
+  if (!targetChat) return { ok: false, error: 'no storage chat selected' };
+
+  return withLock_(function () {
+    var before = findConfig_(h) || cfg;
+    var payload = buildIndexPayload_(h);
+    payload.storage_chat_id = targetChat;
+    var blob = Utilities.newBlob(JSON.stringify(payload), 'application/json', INDEX_FILE_NAME);
+    var res = tgPost_(token, 'sendDocument', {
+      chat_id: targetChat,
+      caption: INDEX_CAPTION_MARKER,
+      document: blob
+    });
+    if (!res.ok) return { ok: false, error: res.error || 'could not publish index' };
+    var sent = res.result || {};
+    var messageId = sent.message_id;
+    var fileId = sent.document && sent.document.file_id;
+    if (!messageId || !fileId) {
+      return { ok: false, error: 'telegram returned an incomplete index message' };
+    }
+    var pin = tgPost_(token, 'pinChatMessage', {
+      chat_id: targetChat,
+      message_id: messageId,
+      disable_notification: 'true'
+    });
+    if (!pin.ok) {
+      tgPost_(token, 'deleteMessage', { chat_id: targetChat, message_id: messageId });
+      return { ok: false, error: pin.error || 'could not pin index' };
+    }
+
+    var t = readTable_('bot_config');
+    var existing = null;
+    for (var i = 0; i < t.rows.length; i++) {
+      if (String(t.rows[i].bot_token_hash) === h) { existing = t.rows[i]; break; }
+    }
+    var updatedAt = nowIso_();
+    var rec = existing ? existing : { bot_token_hash: h, bot_username: before.bot_username || '' };
+    rec.bot_token_hash = h;
+    rec.storage_chat_id = targetChat;
+    rec.index_message_id = String(messageId);
+    rec.index_file_id = String(fileId);
+    rec.index_updated_at = updatedAt;
+    if (existing) updateRow_(t.sheet, t.headers, existing._row, rec);
+    else appendRow_('bot_config', rec);
+
+    if (before.index_message_id && String(before.index_message_id) !== String(messageId) &&
+        String(before.storage_chat_id) === targetChat) {
+      tgPost_(token, 'deleteMessage', { chat_id: targetChat, message_id: before.index_message_id });
+    }
+    return { ok: true, message_id: messageId, file_id: fileId, updated_at: updatedAt };
+  });
+}
+
+function syncIndexBestEffort_(token, h, chatId) {
+  try {
+    return syncIndex_(token, h, chatId);
+  } catch (err) {
+    return { ok: false, error: 'index sync failed' };
+  }
+}
+
+function fetchPinnedIndex_(token, chatId) {
+  var chat = tgGet_(token, 'getChat', { chat_id: chatId });
+  if (!chat.ok) return { ok: false, error: chat.error || 'could not access chat' };
+  var info = chat.result || {};
+  var pinned = info.pinned_message || {};
+  var doc = pinned.document || {};
+  if (!doc.file_id ||
+      (doc.file_name !== INDEX_FILE_NAME && pinned.caption !== INDEX_CAPTION_MARKER)) {
+    return {
+      ok: false,
+      not_found: true,
+      error: 'No Telegram Cloud index is pinned in this chat yet. Upload a file first, ' +
+             'or make sure the bot can pin messages in this chat.'
+    };
+  }
+  var fetched = fetchTelegramFile_(token, doc.file_id);
+  if (!fetched.ok) {
+    return { ok: false, error: fetched.error || 'could not download the pinned index from Telegram' };
+  }
+  var payload;
+  try {
+    payload = JSON.parse(fetched.blob.getDataAsString());
+  } catch (err) {
+    return { ok: false, error: 'The pinned index on Telegram is not valid JSON.' };
+  }
+  if (!payload || payload.format !== INDEX_FORMAT) {
+    return { ok: false, error: 'The pinned message is not a Telegram Cloud index.' };
+  }
+  var version = parseInt(payload.version, 10) || 0;
+  if (version < 1 || version > INDEX_VERSION) {
+    return { ok: false, error: 'The pinned index has an unsupported version.' };
+  }
+  return {
+    ok: true,
+    index: payload,
+    chat_info: info,
+    pinned_message_id: pinned.message_id,
+    tg_file_id: doc.file_id
+  };
+}
+
+function restoreFromTelegram_(token, h, chatId) {
+  chatId = String(chatId);
+  var found = fetchPinnedIndex_(token, chatId);
+  if (!found.ok) return found;
+  var payload = found.index || {};
+  var idxChat = String(payload.storage_chat_id || '').trim();
+  if (idxChat && idxChat !== chatId) {
+    return { ok: false, error: 'The pinned index belongs to a different chat.' };
+  }
+  if (!Array.isArray(payload.files) || !Array.isArray(payload.folders)) {
+    return { ok: false, error: 'The pinned index is corrupted (missing file list).' };
+  }
+
+  var files = [];
+  var seenIds = {};
+  payload.files.forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    var fid = String(item.id || '').trim();
+    var name = cleanFileName_(item.file_name);
+    var folderPath = cleanPath_(item.folder_path || '');
+    if (!fid || !name || folderPath === null || seenIds[fid]) return;
+    var manifest = Array.isArray(item.chunk_manifest) ? item.chunk_manifest.filter(function (m) {
+      return m && typeof m === 'object' && m.telegram_file_id;
+    }) : [];
+    manifest.sort(function (a, b) {
+      return (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0);
+    });
+    files.push({
+      id: fid,
+      file_name: name,
+      folder_path: folderPath,
+      file_id: String(item.file_id || ''),
+      file_size: Number(item.file_size) || 0,
+      mime_type: String(item.mime_type || 'application/octet-stream'),
+      message_id: Number(item.message_id) || 0,
+      chat_id: String(item.chat_id || idxChat || chatId),
+      uploaded_at: String(item.uploaded_at || ''),
+      chunk_count: manifest.length || (Number(item.chunk_count) || 0),
+      chunk_manifest: manifest.length ? manifest : null
+    });
+    seenIds[fid] = true;
+  });
+
+  var seenPaths = {};
+  var folders = [];
+  payload.folders.forEach(function (item) {
+    var p = cleanPath_(item && typeof item === 'object' ? item.path : item);
+    if (!p || seenPaths[p]) return;
+    seenPaths[p] = true;
+    folders.push({
+      path: p,
+      created_at: String((item && typeof item === 'object' && item.created_at) || '')
+    });
+  });
+
+  var chatInfo = found.chat_info || {};
+  var chatTitle = payload.chat_title || chatInfo.title || chatInfo.first_name || '';
+  var botUsername = payload.bot_username || '';
+  var now = nowIso_();
+  var pinnedId = found.pinned_message_id;
+  var tgFileId = found.tg_file_id;
+  var updatedAt = String(payload.updated_at || now);
+
+  withLock_(function () {
+    deleteRowsWhere_('files', function (r) { return String(r.bot_token_hash) === h; });
+    deleteRowsWhere_('folders', function (r) { return String(r.bot_token_hash) === h; });
+    appendRows_('files', files.map(function (f) {
+      return {
+        id: f.id,
+        bot_token_hash: h,
+        file_name: f.file_name,
+        folder_path: f.folder_path,
+        file_id: f.file_id,
+        file_size: f.file_size,
+        mime_type: f.mime_type,
+        message_id: f.message_id,
+        chat_id: f.chat_id,
+        uploaded_at: f.uploaded_at || now,
+        chunk_count: f.chunk_count,
+        chunk_manifest: f.chunk_manifest ? JSON.stringify(f.chunk_manifest) : ''
+      };
+    }));
+    appendRows_('folders', folders.map(function (f) {
+      return { bot_token_hash: h, path: f.path, created_at: f.created_at || now };
+    }));
+
+    var t = readTable_('bot_config');
+    var existing = null;
+    for (var i = 0; i < t.rows.length; i++) {
+      if (String(t.rows[i].bot_token_hash) === h) { existing = t.rows[i]; break; }
+    }
+    var rec = existing ? existing : {};
+    rec.bot_token_hash = h;
+    rec.bot_username = botUsername || rec.bot_username || '';
+    rec.storage_chat_id = chatId;
+    rec.chat_title = chatTitle || rec.chat_title || '';
+    rec.updated_at = now;
+    rec.index_message_id = String(pinnedId || rec.index_message_id || '');
+    rec.index_file_id = String(tgFileId || rec.index_file_id || '');
+    rec.index_updated_at = updatedAt;
+    if (existing) updateRow_(t.sheet, t.headers, existing._row, rec);
+    else appendRow_('bot_config', rec);
+  });
+
+  return {
+    ok: true,
+    restored: { files: files.length, folders: folders.length, updated_at: updatedAt },
+    chat_title: chatTitle || null
   };
 }
 
@@ -584,8 +920,10 @@ function handleFoldersCreate_(body) {
   var path = cleanPath_(body.path);
   if (!path) return { ok: false, error: 'folder path is required' };
   if (path === null) return { ok: false, error: 'invalid folder path' };
-  var h = tokenHash_(auth.token);
+  var token = auth.token;
+  var h = tokenHash_(token);
   withLock_(function () { ensureFolder_(h, path); });
+  syncIndexBestEffort_(token, h);
   return { ok: true, folder: { path: path } };
 }
 
@@ -646,6 +984,7 @@ function handleFoldersDelete_(body) {
       return String(r.bot_token_hash) === h && pathIsUnder_(String(r.path || ''), path);
     });
   });
+  syncIndexBestEffort_(token, h);
   return {
     ok: true,
     deleted_files: filesUnder.length,
@@ -664,7 +1003,7 @@ function handleFoldersRename_(body) {
   if (newPath === oldPath) return { ok: false, error: 'new name is the same as the old name' };
   if (pathIsUnder_(newPath, oldPath)) return { ok: false, error: 'a folder cannot be moved into itself' };
 
-  return withLock_(function () {
+  var result = withLock_(function () {
     var filesTable = readTable_('files');
     var foldersTable = readTable_('folders');
     var destExplicit = foldersTable.rows.some(function (f) {
@@ -710,6 +1049,8 @@ function handleFoldersRename_(body) {
     }
     return { ok: true, old_path: oldPath, new_path: newPath };
   });
+  if (result.ok) syncIndexBestEffort_(token, h);
+  return result;
 }
 
 function handleFilesMove_(body) {
@@ -720,8 +1061,9 @@ function handleFilesMove_(body) {
   if (!fileId || folderPath === null) {
     return { ok: false, error: 'file id and a valid folder_path are required' };
   }
-  var h = tokenHash_(auth.token);
-  return withLock_(function () {
+  var token = auth.token;
+  var h = tokenHash_(token);
+  var result = withLock_(function () {
     var t = readTable_('files');
     var row = null;
     for (var i = 0; i < t.rows.length; i++) {
@@ -736,6 +1078,8 @@ function handleFilesMove_(body) {
     updateRow_(t.sheet, t.headers, row._row, row);
     return { ok: true, id: String(fileId), folder_path: folderPath };
   });
+  if (result.ok) syncIndexBestEffort_(token, h);
+  return result;
 }
 
 function handleFilesRename_(body) {
@@ -790,6 +1134,7 @@ function handleFilesRename_(body) {
       });
     }
   }
+  syncIndexBestEffort_(token, h);
   return { ok: true, id: String(fileId), file_name: newName };
 }
 
@@ -815,6 +1160,7 @@ function handleFilesDelete_(body) {
       return String(r.id) === String(fileId) && String(r.bot_token_hash) === h;
     });
   });
+  syncIndexBestEffort_(token, h);
   return { ok: true };
 }
 
@@ -838,7 +1184,7 @@ function handleFilesUpload_(body) {
   if (fileSize > MAX_FILE_SIZE) {
     return {
       ok: false,
-      error: 'file too large. Telegram Bot API document limit is ' +
+      error: 'file too large. Maximum file size is ' +
              Math.floor(MAX_FILE_SIZE / (1024 * 1024)) + ' MB'
     };
   }
@@ -991,6 +1337,7 @@ function handleFilesUpload_(body) {
     if (fileRow.folder_path) ensureFolder_(h, fileRow.folder_path);
     appendRow_('files', fileRow);
   });
+  syncIndexBestEffort_(token, h, chatId);
 
   var response = {
     ok: true,
