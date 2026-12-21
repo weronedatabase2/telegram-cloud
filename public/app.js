@@ -8,7 +8,7 @@ const els = {
   btnSharePreview: $('btn-share-preview'), btnShareDownload: $('btn-share-download'), btnShareSave: $('btn-share-save'),
   shareViewError: $('share-view-error'), shareErrorMsg: $('share-error-msg'),
   btnShareSignin: $('btn-share-signin'), btnShareSwitch: $('btn-share-switch'),
-  setupView: $('setup-view'), setupShareBanner: $('setup-share-banner'),
+  setupView: $('setup-view'), setupShareBanner: $('setup-share-banner'), tutorialVideo: $('tutorial-video'),
   step1: $('setup-step-1'), step2: $('setup-step-2'),
   tokenInput: $('token-input'), btnToggleToken: $('btn-toggle-token'), btnValidate: $('btn-validate'),
   setupError: $('setup-error'), chatsSelect: $('chats-select'), btnSetup: $('btn-setup'),
@@ -1238,6 +1238,7 @@ async function openShareLanding(shareId) {
   state.pendingShareId = shareId;
   state.activeShare = null;
   els.setupView.hidden = true;
+  els.tutorialVideo?.pause?.();
   els.appView.hidden = true;
   els.shareView.hidden = false;
   els.shareViewLoading.hidden = false;
@@ -1311,6 +1312,7 @@ function promptSignInForShare() {
   els.step2.hidden = true;
   els.tokenInput.value = '';
   els.tokenInput.focus({ preventScroll: true });
+  if (els.tutorialVideo) { els.tutorialVideo.muted = true; els.tutorialVideo.play().catch(() => {}); }
 }
 
 els.btnShareSignin.addEventListener('click', promptSignInForShare);
@@ -1598,6 +1600,7 @@ els.btnLogout.addEventListener('click', () => {
   els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;
   els.setupShareBanner.hidden = true;
   els.step1.hidden = false; els.step2.hidden = true; els.tokenInput.value = '';
+  if (els.tutorialVideo) { els.tutorialVideo.muted = true; els.tutorialVideo.play().catch(() => {}); }
 });
 
 /* ---------------- Folders, Shared view & rendering ---------------- */
@@ -2363,6 +2366,7 @@ function enterApp() {
   state.appActive = true;
   els.shareView.hidden = true;
   els.setupView.hidden = true;
+  els.tutorialVideo?.pause?.();
   els.appView.hidden = false;
   document.title = 'My Drive — Telegram Cloud';
   if (deferredInstallPrompt) els.installBar.hidden = false;
@@ -2427,7 +2431,11 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('./service-wo
     return;
   }
 
-  if (!saved?.token) { els.tokenInput.focus({ preventScroll: true }); return; }
+  if (!saved?.token) {
+    els.tokenInput.focus({ preventScroll: true });
+    if (els.tutorialVideo) { els.tutorialVideo.muted = true; els.tutorialVideo.play().catch(() => {}); }
+    return;
+  }
 
   if (state.storageChatId) {
     saveSession();

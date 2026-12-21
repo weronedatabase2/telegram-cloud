@@ -74,62 +74,81 @@
     </section>
   </main>
 
-  <!-- Setup -->
-  <main id="setup-view" class="flex min-h-dvh items-center justify-center px-4 py-10">
-    <section class="w-full max-w-md rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="setup-title">
-      <div class="mb-6 flex items-center gap-3">
-        <span class="grid size-12 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
-          <svg class="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
-        </span>
-        <div>
-          <h1 id="setup-title" class="text-2xl font-medium tracking-tight">My Drive</h1>
-          <p class="text-sm text-[#5f6368] dark:text-[#9aa0a6]">Your files in Telegram</p>
+  <!-- Setup / Landing Page -->
+  <main id="setup-view" class="flex min-h-dvh items-center justify-center px-4 py-8 sm:px-6">
+    <div class="grid w-full max-w-5xl grid-cols-1 items-center gap-6 lg:grid-cols-[minmax(0,25rem)_minmax(0,1fr)] lg:gap-8">
+      <section class="w-full rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="setup-title">
+        <div class="mb-6 flex items-center gap-3">
+          <span class="grid size-12 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
+            <svg class="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
+          </span>
+          <div>
+            <h1 id="setup-title" class="text-2xl font-medium tracking-tight">My Drive</h1>
+            <p class="text-sm text-[#5f6368] dark:text-[#9aa0a6]">Your files in Telegram</p>
+          </div>
         </div>
-      </div>
 
-      <p id="setup-share-banner" hidden class="mb-4 rounded-2xl bg-[#edf2fc] px-4 py-3 text-xs text-[#041e49] dark:bg-[#004a77]/50 dark:text-[#d3e3fd]">
-        Sign in with your Telegram bot to open or save the shared file.
-      </p>
-
-      <div id="setup-step-1">
-        <label for="token-input" class="mb-2 block text-sm font-medium">Bot token</label>
-        <div class="relative">
-          <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
-                 placeholder="123456789:AA…" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 pr-14 text-base outline-none transition placeholder:text-[#80868b] focus:border-[#0b57d0] focus:ring-2 focus:ring-[#0b57d0]/20 dark:border-[#8e918f]" />
-          <button id="btn-toggle-token" type="button" class="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-r-2xl text-[#5f6368] dark:text-[#9aa0a6]" aria-label="Show token" aria-pressed="false">
-            <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="3"/></svg>
-          </button>
-        </div>
-        <p id="setup-error" class="mt-3 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
-        <button id="btn-validate" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] text-base font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-60">Continue</button>
-        <details class="group mt-6 text-sm">
-          <summary class="cursor-pointer font-medium text-[#0b57d0] dark:text-[#a8c7fa]">How do I get a token?</summary>
-          <ol class="mt-3 list-decimal space-y-1 pl-5 text-[#5f6368] dark:text-[#9aa0a6]">
-            <li>Open <a class="font-medium text-[#0b57d0] dark:text-[#a8c7fa]" href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> in Telegram.</li>
-            <li>Send <code>/newbot</code> and follow its instructions.</li>
-            <li>Copy the token it gives you and paste it above.</li>
-          </ol>
-        </details>
-        <p class="mt-5 text-xs leading-5 text-[#80868b]">Your token stays in this tab. No file size limit — large files are uploaded in 16 MiB chunks. Use the same bot token on another device to restore your drive.</p>
-      </div>
-
-      <div id="setup-step-2" hidden>
-        <p class="flex items-center gap-3 rounded-2xl bg-[#f0f4f9] px-4 py-3 dark:bg-white/5">
-          <span id="bot-avatar" class="grid size-10 shrink-0 place-items-center rounded-full bg-[#0b57d0] font-medium text-white">B</span>
-          <span class="min-w-0"><span id="bot-name" class="block truncate font-medium">Bot</span><span id="bot-username" class="block truncate text-sm text-[#5f6368] dark:text-[#9aa0a6]"></span></span>
+        <p id="setup-share-banner" hidden class="mb-4 rounded-2xl bg-[#edf2fc] px-4 py-3 text-xs text-[#041e49] dark:bg-[#004a77]/50 dark:text-[#d3e3fd]">
+          Sign in with your Telegram bot to open or save the shared file.
         </p>
-        <label for="chats-select" class="mb-2 mt-6 block text-sm font-medium">Save files to</label>
-        <select id="chats-select" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 outline-none focus:border-[#0b57d0] dark:border-[#8e918f] dark:[color-scheme:dark]"></select>
-        <p id="no-chats-help" class="mt-4 rounded-2xl bg-[#fef7e0] px-4 py-3 text-sm text-[#5f6368] dark:bg-[#3a2f13] dark:text-[#e3c46a]" hidden>
-          No chats yet. Open <a id="bot-telegram-link" class="font-medium underline" href="https://t.me/BotFather" target="_blank" rel="noopener">your bot</a> in Telegram, send <code>/start</code>, then tap Refresh.
-        </p>
-        <button id="btn-setup" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open My Drive</button>
-        <div class="mt-3 flex items-center justify-between">
-          <button id="btn-cancel-setup" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Back</button>
-          <button id="btn-refresh-chats" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Refresh</button>
+
+        <div id="setup-step-1">
+          <label for="token-input" class="mb-2 block text-sm font-medium">Bot token</label>
+          <div class="relative">
+            <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+                   placeholder="123456789:AA…" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 pr-14 text-base outline-none transition placeholder:text-[#80868b] focus:border-[#0b57d0] focus:ring-2 focus:ring-[#0b57d0]/20 dark:border-[#8e918f]" />
+            <button id="btn-toggle-token" type="button" class="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-r-2xl text-[#5f6368] dark:text-[#9aa0a6]" aria-label="Show token" aria-pressed="false">
+              <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <p id="setup-error" class="mt-3 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
+          <button id="btn-validate" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] text-base font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-60">Continue</button>
+          <p class="mt-5 text-xs leading-5 text-[#80868b]">Your token stays in this tab. No file size limit — large files are uploaded in 16 MiB chunks. Use the same bot token on another device to restore your drive.</p>
         </div>
-      </div>
-    </section>
+
+        <div id="setup-step-2" hidden>
+          <p class="flex items-center gap-3 rounded-2xl bg-[#f0f4f9] px-4 py-3 dark:bg-white/5">
+            <span id="bot-avatar" class="grid size-10 shrink-0 place-items-center rounded-full bg-[#0b57d0] font-medium text-white">B</span>
+            <span class="min-w-0"><span id="bot-name" class="block truncate font-medium">Bot</span><span id="bot-username" class="block truncate text-sm text-[#5f6368] dark:text-[#9aa0a6]"></span></span>
+          </p>
+          <label for="chats-select" class="mb-2 mt-6 block text-sm font-medium">Save files to</label>
+          <select id="chats-select" class="h-14 w-full rounded-2xl border border-[#747775] bg-transparent px-4 outline-none focus:border-[#0b57d0] dark:border-[#8e918f] dark:[color-scheme:dark]"></select>
+          <p id="no-chats-help" class="mt-4 rounded-2xl bg-[#fef7e0] px-4 py-3 text-sm text-[#5f6368] dark:bg-[#3a2f13] dark:text-[#e3c46a]" hidden>
+            No chats yet. Open <a id="bot-telegram-link" class="font-medium underline" href="https://t.me/BotFather" target="_blank" rel="noopener">your bot</a> in Telegram, send <code>/start</code>, then tap Refresh.
+          </p>
+          <button id="btn-setup" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open My Drive</button>
+          <div class="mt-3 flex items-center justify-between">
+            <button id="btn-cancel-setup" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Back</button>
+            <button id="btn-refresh-chats" type="button" class="rounded-full px-4 py-2 text-sm font-medium text-[#0b57d0] dark:text-[#a8c7fa]">Refresh</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Autoplaying Video Tutorial -->
+      <section class="w-full rounded-[2rem] bg-white p-5 shadow-[0_2px_18px_rgba(60,64,67,.12)] sm:p-6 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="tutorial-title">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 id="tutorial-title" class="text-base font-medium tracking-tight">How to get your bot token</h2>
+            <p class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">20-second walkthrough using @BotFather</p>
+          </div>
+          <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer" class="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#edf2fc] px-3.5 text-xs font-medium text-[#0b57d0] transition hover:bg-[#d3e3fd] dark:bg-[#004a77]/60 dark:text-[#a8c7fa]">
+            <span>Open @BotFather</span>
+            <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17 17 7M9 7h8v8"/></svg>
+          </a>
+        </div>
+        <div class="overflow-hidden rounded-2xl bg-[#eaf0f9] ring-1 ring-black/5 dark:bg-[#131314] dark:ring-white/10">
+          <video id="tutorial-video" class="aspect-video w-full block" autoplay muted loop playsinline controls preload="auto" poster="./botfather-tutorial-poster.png">
+            <source src="./botfather-tutorial.mp4" type="video/mp4" />
+            Your browser does not support HTML5 video. Open @BotFather in Telegram and send /newbot to get a token.
+          </video>
+        </div>
+        <ol class="mt-3 grid grid-cols-1 gap-1.5 text-xs text-[#5f6368] sm:grid-cols-3 dark:text-[#9aa0a6]">
+          <li class="rounded-xl bg-[#f8fafd] px-3 py-2 dark:bg-white/5"><strong class="text-[#1f1f1f] dark:text-[#e3e3e3]">1.</strong> Open <code>@BotFather</code> &amp; send <code>/newbot</code></li>
+          <li class="rounded-xl bg-[#f8fafd] px-3 py-2 dark:bg-white/5"><strong class="text-[#1f1f1f] dark:text-[#e3e3e3]">2.</strong> Name your bot &amp; copy the API token</li>
+          <li class="rounded-xl bg-[#f8fafd] px-3 py-2 dark:bg-white/5"><strong class="text-[#1f1f1f] dark:text-[#e3e3e3]">3.</strong> Paste it here &amp; send <code>/start</code> to your bot</li>
+        </ol>
+      </section>
+    </div>
   </main>
 
   <!-- App -->

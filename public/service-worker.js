@@ -1,5 +1,5 @@
 /* Telegram Cloud Storage - Service Worker */
-const CACHE_NAME = 'telegram-cloud-v12';
+const CACHE_NAME = 'telegram-cloud-v13';
 const ASSETS = [
   './',
   './style.css',
@@ -9,6 +9,7 @@ const ASSETS = [
   './app.js',
   './manifest.json',
   './icon.svg',
+  './botfather-tutorial-poster.png',
 ];
 
 // Install: cache core assets
