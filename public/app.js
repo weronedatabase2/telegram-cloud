@@ -1930,9 +1930,10 @@ function metaFor(item) {
   if ((state.mode === 'recent' || state.query) && item.folder_path) bits.push(item.folder_path);
   return bits.join(' · ');
 }
-function moreButton(item) {
+function moreButton(item, inline = false) {
   const key = item.kind === 'folder' ? `folder:${item.path}` : `file:${item.id}`;
-  return `<button type="button" class="icon-btn more-btn absolute right-1 top-1 !size-10" data-more="${esc(key)}" aria-label="More actions for ${esc(item.kind === 'folder' ? item.name : item.file_name)}" aria-haspopup="menu"><svg class="size-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>`;
+  const pos = inline ? 'shrink-0 !size-10 -mr-1.5' : 'absolute right-1 top-1 !size-10';
+  return `<button type="button" class="icon-btn more-btn ${pos}" data-more="${esc(key)}" aria-label="More actions for ${esc(item.kind === 'folder' ? item.name : item.file_name)}" aria-haspopup="menu"><svg class="size-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>`;
 }
 function renderItemList(items, container) {
   container.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
@@ -1947,7 +1948,7 @@ function renderItemList(items, container) {
         <span class="min-w-0 flex-1"><span class="block truncate text-[15px]">${esc(name)}</span><span class="block truncate text-xs text-[#80868b] md:hidden">${esc(metaFor(item))}</span></span>
         <span class="hidden w-40 truncate text-sm text-[#5f6368] md:block dark:text-[#9aa0a6]">${esc(isFolder ? metaFor(item) : formatDate(date))}</span>
         <span class="hidden w-20 text-sm text-[#5f6368] md:block dark:text-[#9aa0a6]">${esc(size)}</span>
-        <span class="hidden w-10 md:block"></span>${moreButton(item)}
+        ${moreButton(item, true)}
       </div>`;
     }).join('')}</div>`;
 }
