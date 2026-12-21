@@ -41,7 +41,7 @@ const ALLOWED_METHODS = new Set([
 const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
 const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const MAX_ALLOWED_USERS = 50;
 const MAX_EXPIRY_HOURS = 24 * 365;
@@ -64,8 +64,8 @@ function resolveCors(request, env) {
   const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
   const baseHeaders = {
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token',
-    'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token, Range',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition, Content-Range, Accept-Ranges',
     'Access-Control-Max-Age': '86400',
   };
 
@@ -805,6 +805,61 @@ async function handleFileProxy(request, rawFilePath, corsHeaders) {
   });
 }
 
+async function handleDirectDownload(request, url, corsHeaders) {
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 400, corsHeaders);
+  }
+  const tgFileId = String(url.searchParams.get('file_id') || '').trim();
+  if (!tgFileId || tgFileId.length > 256) {
+    return jsonResponse({ ok: false, error: 'Valid file_id query parameter is required' }, 400, corsHeaders);
+  }
+
+  const resolved = await resolveTelegramFilePath(token, tgFileId);
+  if (!resolved.ok) {
+    return jsonResponse({ ok: false, error: resolved.error }, resolved.status, corsHeaders);
+  }
+
+  const encodedPath = String(resolved.filePath).split('/').map(encodeURIComponent).join('/');
+  const upstreamHeaders = new Headers();
+  const range = request.headers.get('Range');
+  if (range) upstreamHeaders.set('Range', range);
+
+  let upstream;
+  try {
+    upstream = await fetch(`https://api.telegram.org/file/bot${token}/${encodedPath}`, {
+      method: 'GET',
+      headers: upstreamHeaders,
+    });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: 'Could not download file from Telegram.' }, 502, corsHeaders);
+  }
+
+  if (!upstream.ok && upstream.status !== 206) {
+    return jsonResponse(
+      { ok: false, error: 'Telegram could not serve that file (it may have expired or been deleted).' },
+      upstream.status === 404 ? 404 : 502,
+      corsHeaders
+    );
+  }
+
+  const respHeaders = new Headers(corsHeaders);
+  respHeaders.set('Content-Type', upstream.headers.get('Content-Type') || 'application/octet-stream');
+  for (const h of ['Content-Length', 'Content-Range', 'Accept-Ranges']) {
+    const v = upstream.headers.get(h);
+    if (v) respHeaders.set(h, v);
+  }
+  respHeaders.set('Cache-Control', 'no-store');
+
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: respHeaders,
+  });
+}
+
 /* ------------------------------------------------------------------------- */
 /* Entry point                                                               */
 /* ------------------------------------------------------------------------- */
@@ -864,6 +919,10 @@ export default {
         return jsonResponse({ ok: false, error: 'Invalid Telegram method path' }, 400, cors.headers);
       }
       return handleBotProxy(request, method, url.search, cors.headers);
+    }
+
+    if (path === '/tg/download') {
+      return handleDirectDownload(request, url, cors.headers);
     }
 
     if (path.startsWith('/file/')) {

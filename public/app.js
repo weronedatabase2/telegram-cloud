@@ -33,7 +33,7 @@ const els = {
   emptyState: $('empty-state'), emptyTitle: $('empty-title'), emptyMsg: $('empty-msg'), btnEmptyUpload: $('btn-empty-upload'),
   uploadInput: $('upload-input'), folderInput: $('folder-input'), dragOverlay: $('drag-overlay'),
   menu: $('menu'), toast: $('toast'),
-  uploadPanel: $('upload-panel'), uploadList: $('upload-list'), btnUploadClose: $('btn-upload-close'),
+  uploadPanel: $('upload-panel'), uploadList: $('upload-list'), btnUploadClear: $('btn-upload-clear'), btnUploadClose: $('btn-upload-close'),
   promptModal: $('prompt-modal'), promptForm: $('prompt-form'), promptTitle: $('prompt-title'),
   promptLabel: $('prompt-label'), promptInput: $('prompt-input'), promptError: $('prompt-error'),
   btnPromptCancel: $('btn-prompt-cancel'), btnPromptConfirm: $('btn-prompt-confirm'),
@@ -60,9 +60,9 @@ const THEME_KEY = 'tg-theme-pref';
 const IDB_NAME = 'telegram-cloud-cache-v1';
 const IDB_STORE = 'drives';
 
-// 16 MiB chunks: safely under Telegram's 20 MB getFile download limit and
-// 50 MB sendDocument upload limit, streamed directly through the Worker.
-const CHUNK_SIZE = 16 * 1024 * 1024;
+// 19 MiB chunks (defined in transfers.js): safely under Telegram's 20 MB getFile limit.
+const CHUNK_SIZE = window.TGTransfers?.CHUNK_SIZE || (19 * 1024 * 1024);
+const PREVIEW_SOFT_MAX_BYTES = 300 * 1024 * 1024; // avoid buffering huge multi-GB files into preview RAM
 const INDEX_FILE_NAME = 'telegram-cloud-index.json';
 const INDEX_CAPTION_MARKER = 'Telegram Cloud index';
 const INDEX_FORMAT = 'telegram-cloud-index';
@@ -595,12 +595,10 @@ async function fetchBinaryWithRetry(url, headers = {}, maxAttempts = 4) {
 }
 
 async function tgDownloadBytes(tgFileId) {
-  const info = await tgCall('getFile', { params: { file_id: tgFileId } });
-  if (!info.ok) return { ok: false, error: info.error || 'Could not resolve file on Telegram.' };
-  const filePath = info.result?.file_path;
-  if (!filePath) return { ok: false, error: 'Telegram did not return a file path.' };
-  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
-  return fetchBinaryWithRetry(`${WORKER_URL}/file/${encodedPath}`, { 'X-Bot-Token': state.token });
+  return fetchBinaryWithRetry(
+    `${WORKER_URL}/tg/download?file_id=${encodeURIComponent(tgFileId)}`,
+    { 'X-Bot-Token': state.token }
+  );
 }
 
 /* ---------------- Pinned Telegram Index (metadata sync & restore) ---------------- */
@@ -831,45 +829,72 @@ function updateSharedBadge() {
   els.sharedBadge.hidden = n === 0;
 }
 
-async function fetchSharedFileBlob(share, { onProgress = null } = {}) {
+async function fetchSharedFileBlob(share, { onProgress = null, signal = null } = {}) {
   const meta = share.meta || {};
   const chunkCount = Number(meta.chunk_count) || 0;
   const headers = state.token ? { 'X-Bot-Token': state.token } : {};
   const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
+  const urls = chunkCount > 0
+    ? Array.from({ length: chunkCount }, (_, i) => `${baseUrl}?part=${i}`)
+    : [baseUrl];
 
-  if (chunkCount > 0) {
-    const parts = [];
-    for (let i = 0; i < chunkCount; i++) {
-      if (onProgress) onProgress(i, chunkCount);
-      const res = await fetchBinaryWithRetry(`${baseUrl}?part=${i}`, headers);
-      if (!res.ok) throw new Error(res.error || 'Could not download shared file.');
-      parts.push(res.buffer);
-    }
-    if (onProgress) onProgress(chunkCount, chunkCount);
-    return new Blob(parts, { type: meta.mime_type || 'application/octet-stream' });
-  }
-
-  const res = await fetchBinaryWithRetry(baseUrl, headers);
-  if (!res.ok) throw new Error(res.error || 'Could not download shared file.');
-  return new Blob([res.buffer], { type: meta.mime_type || 'application/octet-stream' });
+  const { blob } = await window.TGTransfers.runParallelDownload({
+    urls,
+    headers,
+    totalBytes: Number(meta.file_size) || 0,
+    mimeType: meta.mime_type || 'application/octet-stream',
+    fileName: meta.file_name || 'shared-file',
+    signal,
+    onProgress,
+  });
+  return blob;
 }
 
 async function downloadSharedFile(share) {
   const meta = share.meta || {};
+  const fileName = meta.file_name || 'shared-file';
+  const fileSize = Number(meta.file_size) || 0;
   const chunkCount = Number(meta.chunk_count) || 0;
+
+  // Acquire disk save handle synchronously within the click gesture for large files.
+  const save = await window.TGTransfers.acquireSaveHandle(fileName, fileSize, chunkCount);
+  if (save.mode === 'cancelled') return;
+
+  const headers = state.token ? { 'X-Bot-Token': state.token } : {};
+  const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
+  const urls = chunkCount > 0
+    ? Array.from({ length: chunkCount }, (_, i) => `${baseUrl}?part=${i}`)
+    : [baseUrl];
+
+  const row = createTransferRow({
+    kind: 'download',
+    name: fileName,
+    totalBytes: fileSize,
+    pausable: false,
+  });
+
   try {
-    if (chunkCount > 1) toast(`Downloading ${meta.file_name} (1/${chunkCount})…`, 60000);
-    const blob = await fetchSharedFileBlob(share, {
-      onProgress: chunkCount > 1
-        ? (done, total) => toast(done < total ? `Downloading ${meta.file_name} (${done + 1}/${total})…` : `Downloaded ${meta.file_name}`, done < total ? 60000 : 2500)
-        : null,
+    const res = await window.TGTransfers.runParallelDownload({
+      urls,
+      headers,
+      totalBytes: fileSize,
+      mimeType: meta.mime_type || 'application/octet-stream',
+      fileName,
+      saveHandle: save.handle,
+      signal: row.controller.signal,
+      onProgress: (p) => row.update(p),
     });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = meta.file_name || 'shared-file'; document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    if (!res.streamedToDisk && res.blob) {
+      triggerBlobDownload(res.blob, fileName);
+    }
+    row.finish(true, res.streamedToDisk ? 'Saved to disk' : 'Done');
   } catch (e) {
-    toast(e.message || 'Could not download shared file.', 6000);
+    if (e?.name === 'AbortError') {
+      row.finish(false, 'Cancelled');
+    } else {
+      row.finish(false, e.message || 'Download failed');
+      toast(e.message || 'Could not download shared file.', 6000);
+    }
   }
 }
 
@@ -881,96 +906,54 @@ async function saveSharedToMyDrive(share, triggerBtn = null) {
   const meta = share.meta || {};
   const fileName = cleanFileName(meta.file_name) || 'shared-file';
   const mimeType = meta.mime_type || 'application/octet-stream';
+  const fileSize = Number(meta.file_size) || 0;
   const chunkCount = Number(meta.chunk_count) || 0;
+
+  const row = createTransferRow({
+    kind: 'copy',
+    name: fileName,
+    totalBytes: fileSize,
+    pausable: chunkCount > 1,
+  });
 
   setBusy(triggerBtn, true, 'Saving…');
   try {
-    toast(`Copying “${fileName}” to your Drive…`, 60000);
-    const headers = state.token ? { 'X-Bot-Token': state.token } : {};
-    const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
-
-    // Stream chunk-by-chunk (or single file) from shared source directly into recipient's Telegram chat.
-    if (chunkCount > 0) {
-      const manifest = [];
-      let totalBytes = 0;
-      for (let i = 0; i < chunkCount; i++) {
-        toast(`Copying “${fileName}” (${i + 1}/${chunkCount})…`, 60000);
-        const dl = await fetchBinaryWithRetry(`${baseUrl}?part=${i}`, headers);
-        if (!dl.ok) throw new Error(dl.error || 'Could not download shared chunk.');
-        const chunkBlob = new Blob([dl.buffer], { type: mimeType });
-        const caption = chunkCount > 1 ? `${fileName} part ${i + 1}/${chunkCount}` : fileName;
-        const up = await tgUploadDocument({
-          chatId: state.storageChatId,
-          blob: chunkBlob,
-          fileName,
-          caption,
-        });
-        if (!up.ok || !up.result?.document?.file_id) {
-          for (const sent of manifest) {
-            if (sent.telegram_message_id) {
-              tgCall('deleteMessage', { jsonBody: { chat_id: state.storageChatId, message_id: sent.telegram_message_id }, maxAttempts: 1 }).catch(() => {});
-            }
-          }
-          throw new Error(up.error || 'Could not upload chunk to your Telegram chat.');
-        }
-        const doc = up.result.document;
-        const size = Number(doc.file_size || dl.buffer.byteLength);
-        totalBytes += size;
-        manifest.push({
-          chunk_index: i,
-          telegram_file_id: String(doc.file_id),
-          telegram_message_id: Number(up.result.message_id) || 0,
-          chunk_size: size,
-        });
-      }
-      state.files.unshift({
-        id: makeId(),
-        file_name: fileName,
-        folder_path: '',
-        file_id: '',
-        file_size: Number(meta.file_size) || totalBytes,
-        mime_type: mimeType,
-        message_id: 0,
-        chat_id: String(state.storageChatId),
-        uploaded_at: nowIso(),
-        chunk_count: manifest.length,
-        chunk_manifest: manifest,
-      });
-    } else {
-      const dl = await fetchBinaryWithRetry(baseUrl, headers);
-      if (!dl.ok) throw new Error(dl.error || 'Could not download shared file.');
-      const blob = new Blob([dl.buffer], { type: mimeType });
-      const up = await tgUploadDocument({
-        chatId: state.storageChatId,
-        blob,
-        fileName,
-        caption: fileName,
-      });
-      if (!up.ok || !up.result?.document?.file_id) {
-        throw new Error(up.error || 'Could not upload file to your Telegram chat.');
-      }
-      const doc = up.result.document;
-      state.files.unshift({
-        id: makeId(),
-        file_name: fileName,
-        folder_path: '',
-        file_id: String(doc.file_id),
-        file_size: Number(doc.file_size || meta.file_size || dl.buffer.byteLength),
-        mime_type: mimeType,
-        message_id: Number(up.result.message_id) || 0,
-        chat_id: String(state.storageChatId),
-        uploaded_at: nowIso(),
-        chunk_count: 0,
-        chunk_manifest: null,
-      });
-    }
-
+    const result = await window.TGTransfers.runPipelinedShareCopy({
+      workerUrl: WORKER_URL,
+      token: state.token,
+      chatId: state.storageChatId,
+      share,
+      fileName,
+      controller: row.controller,
+      onDeleteMessage: (msgId) => {
+        tgCall('deleteMessage', { jsonBody: { chat_id: state.storageChatId, message_id: msgId }, maxAttempts: 1 }).catch(() => {});
+      },
+    });
+    state.files.unshift({
+      id: makeId(),
+      file_name: fileName,
+      folder_path: '',
+      file_id: result.file_id,
+      file_size: result.file_size,
+      mime_type: mimeType,
+      message_id: result.message_id,
+      chat_id: String(state.storageChatId),
+      uploaded_at: nowIso(),
+      chunk_count: result.chunk_count,
+      chunk_manifest: result.chunk_manifest,
+    });
     await syncIndexBestEffort();
     renderAll();
+    row.finish(true, 'Saved to Drive');
     toast(`Saved “${fileName}” to My Drive`);
     return true;
   } catch (e) {
-    toast(e.message || 'Could not save to My Drive.', 6000);
+    if (e?.name === 'AbortError') {
+      row.finish(false, 'Cancelled');
+    } else {
+      row.finish(false, e.message || 'Copy failed');
+      toast(e.message || 'Could not save to My Drive.', 6000);
+    }
     return false;
   } finally {
     setBusy(triggerBtn, false);
@@ -1191,44 +1174,81 @@ async function backendDeleteFolder(path) {
   return { ok: true };
 }
 
-async function backendFileBlob(file, { onProgress = null } = {}) {
+function driveChunkUrls(file) {
   const manifest = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length
     ? [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))
     : null;
-
   if (manifest) {
-    const parts = [];
-    for (let i = 0; i < manifest.length; i++) {
-      if (onProgress) onProgress(i, manifest.length);
-      const res = await tgDownloadBytes(manifest[i].telegram_file_id);
-      if (!res.ok) throw new Error(res.error || 'Could not download the file.');
-      parts.push(res.buffer);
-    }
-    if (onProgress) onProgress(manifest.length, manifest.length);
-    return new Blob(parts, { type: file.mime_type || 'application/octet-stream' });
+    return manifest.map((m) => `${WORKER_URL}/tg/download?file_id=${encodeURIComponent(m.telegram_file_id)}`);
   }
-
   if (!file.file_id) throw new Error('File metadata is missing its Telegram file ID.');
-  const res = await tgDownloadBytes(file.file_id);
-  if (!res.ok) throw new Error(res.error || 'Could not download the file.');
-  return new Blob([res.buffer], { type: file.mime_type || 'application/octet-stream' });
+  return [`${WORKER_URL}/tg/download?file_id=${encodeURIComponent(file.file_id)}`];
+}
+
+function triggerBlobDownload(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = fileName || 'download';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+async function backendFileBlob(file, { onProgress = null, signal = null } = {}) {
+  const urls = driveChunkUrls(file);
+  const { blob } = await window.TGTransfers.runParallelDownload({
+    urls,
+    headers: { 'X-Bot-Token': state.token },
+    totalBytes: Number(file.file_size) || 0,
+    mimeType: file.mime_type || 'application/octet-stream',
+    fileName: file.file_name,
+    signal,
+    onProgress,
+  });
+  return blob;
 }
 
 async function downloadFile(file) {
-  const isChunked = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length > 1;
+  const fileName = file.file_name || 'download';
+  const fileSize = Number(file.file_size) || 0;
+  const chunkCount = Array.isArray(file.chunk_manifest) ? file.chunk_manifest.length : Number(file.chunk_count) || 0;
+
+  let urls;
+  try { urls = driveChunkUrls(file); }
+  catch (e) { toast(e.message || 'Could not download the file.', 6000); return; }
+
+  // Acquire streaming-to-disk file handle synchronously within user gesture for large files.
+  const save = await window.TGTransfers.acquireSaveHandle(fileName, fileSize, chunkCount);
+  if (save.mode === 'cancelled') return;
+
+  const row = createTransferRow({
+    kind: 'download',
+    name: fileName,
+    totalBytes: fileSize,
+    pausable: false,
+  });
+
   try {
-    if (isChunked) toast(`Downloading ${file.file_name} (1/${file.chunk_manifest.length})…`, 60000);
-    const blob = await backendFileBlob(file, {
-      onProgress: isChunked
-        ? (done, total) => toast(done < total ? `Downloading ${file.file_name} (${done + 1}/${total})…` : `Downloaded ${file.file_name}`, done < total ? 60000 : 2500)
-        : null,
+    const res = await window.TGTransfers.runParallelDownload({
+      urls,
+      headers: { 'X-Bot-Token': state.token },
+      totalBytes: fileSize,
+      mimeType: file.mime_type || 'application/octet-stream',
+      fileName,
+      saveHandle: save.handle,
+      signal: row.controller.signal,
+      onProgress: (p) => row.update(p),
     });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = file.file_name; document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    if (!res.streamedToDisk && res.blob) {
+      triggerBlobDownload(res.blob, fileName);
+    }
+    row.finish(true, res.streamedToDisk ? 'Saved to disk' : 'Done');
   } catch (e) {
-    toast(e.message || 'Could not download the file.', 6000);
+    if (e?.name === 'AbortError') {
+      row.finish(false, 'Cancelled');
+    } else {
+      row.finish(false, e.message || 'Download failed');
+      toast(e.message || 'Could not download the file.', 6000);
+    }
   }
 }
 
@@ -1325,7 +1345,7 @@ els.btnSharePreview.addEventListener('click', () => {
   if (!state.activeShare) return;
   const share = state.activeShare;
   openPreview(share.meta, {
-    blobFetcher: (onProgress) => fetchSharedFileBlob(share, { onProgress }),
+    blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
     onDownload: () => downloadSharedFile(share),
   });
 });
@@ -1748,7 +1768,7 @@ els.sharedList.addEventListener('click', async (e) => {
     if (!share) return;
     if (isPreviewable(share.meta || {})) {
       openPreview(share.meta, {
-        blobFetcher: (onProgress) => fetchSharedFileBlob(share, { onProgress }),
+        blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
         onDownload: () => downloadSharedFile(share),
       });
     } else {
@@ -1916,12 +1936,24 @@ function openItem(item) {
 
 let previewSessionId = 0;
 let previewCleanup = null;
+let previewAbort = null;
 let previewDownloadAction = null;
 
 async function openPreview(file, { blobFetcher = null, onDownload = null } = {}) {
+  // Large-file RAM safeguard: offer streaming download directly to disk instead of loading >300 MB into browser preview memory.
+  const dlAction = onDownload || (() => downloadFile(file));
+  if ((Number(file?.file_size) || 0) > PREVIEW_SOFT_MAX_BYTES) {
+    toast(`“${file.file_name}” (${formatSize(file.file_size)}) is very large for in-browser preview — starting direct download instead.`, 6000);
+    dlAction();
+    return;
+  }
+
   const mySession = ++previewSessionId;
+  if (previewAbort) { try { previewAbort.abort(); } catch (e) {} previewAbort = null; }
   if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
-  previewDownloadAction = onDownload || (() => downloadFile(file));
+  const ac = new AbortController();
+  previewAbort = ac;
+  previewDownloadAction = dlAction;
 
   els.previewTitle.textContent = file.file_name || 'Preview';
   els.previewToolbar.innerHTML = '';
@@ -1934,14 +1966,19 @@ async function openPreview(file, { blobFetcher = null, onDownload = null } = {})
   els.btnPreviewClose.focus({ preventScroll: true });
 
   try {
-    const onProgress = (done, total) => {
-      if (mySession === previewSessionId && total > 1) {
-        els.previewLoadingText.textContent = `Loading part ${Math.min(done + 1, total)} of ${total}…`;
-      }
+    const onProgress = (p) => {
+      if (mySession !== previewSessionId || !p) return;
+      const parts = [`${p.pct ?? 0}%`];
+      if (p.total > 0) parts.push(`${formatSize(p.loaded)} / ${formatSize(p.total)}`);
+      const spd = window.TGTransfers.formatSpeed(p.rate);
+      if (spd) parts.push(spd);
+      const eta = window.TGTransfers.formatEta(p.eta);
+      if (eta) parts.push(eta);
+      els.previewLoadingText.textContent = `Loading preview · ${parts.join(' · ')}`;
     };
     const blob = blobFetcher
-      ? await blobFetcher(onProgress)
-      : await backendFileBlob(file, { onProgress });
+      ? await blobFetcher(onProgress, ac.signal)
+      : await backendFileBlob(file, { onProgress, signal: ac.signal });
     if (mySession !== previewSessionId || els.previewModal.hidden) return;
 
     els.previewLoadingText.textContent = 'Rendering…';
@@ -1954,6 +1991,7 @@ async function openPreview(file, { blobFetcher = null, onDownload = null } = {})
     els.previewLoading.hidden = true;
     els.previewBody.hidden = false;
   } catch (e) {
+    if (e?.name === 'AbortError') return;
     if (mySession === previewSessionId) {
       closePreview();
       toast(e.message || 'Could not load preview.', 6000);
@@ -1963,6 +2001,7 @@ async function openPreview(file, { blobFetcher = null, onDownload = null } = {})
 
 function closePreview() {
   previewSessionId++;
+  if (previewAbort) { try { previewAbort.abort(); } catch (e) {} previewAbort = null; }
   if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
   previewDownloadAction = null;
   els.previewBody.innerHTML = '';
@@ -2219,7 +2258,111 @@ els.btnDeleteConfirm.addEventListener('click', async () => {
   } finally { setBusy(els.btnDeleteConfirm, false); }
 });
 
-/* ---------------- Uploads (16 MiB binary chunks over Worker) ---------------- */
+/* ---------------- Unified Transfer Panel & Parallel Resumable Uploads ---------------- */
+const activeTransfers = new Set();
+
+function createTransferRow({ kind, name, totalBytes = 0, pausable = false }) {
+  els.uploadPanel.hidden = false;
+  const badge = kind === 'download' ? '↓' : (kind === 'copy' ? '⇄' : '↑');
+  const li = document.createElement('li');
+  li.dataset.done = '0';
+  li.className = 'rounded-xl bg-[#f8fafd] p-2.5 dark:bg-white/[.04]';
+  li.innerHTML = `
+    <div class="flex items-center justify-between gap-2 text-xs">
+      <span class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
+        <span class="grid size-5 shrink-0 place-items-center rounded-full bg-[#d3e3fd] text-[11px] font-bold text-[#041e49] dark:bg-[#004a77] dark:text-[#d3e3fd]" aria-hidden="true">${badge}</span>
+        <span class="truncate">${esc(name)}</span>
+      </span>
+      <div class="flex shrink-0 items-center gap-1">
+        ${pausable ? '<button type="button" data-t-pause class="rounded-full px-2 py-0.5 text-[11px] font-medium text-[#0b57d0] hover:bg-black/5 dark:text-[#a8c7fa] dark:hover:bg-white/10">Pause</button>' : ''}
+        <button type="button" data-t-cancel class="grid size-6 place-items-center rounded-full text-[#5f6368] hover:bg-black/10 dark:text-[#9aa0a6] dark:hover:bg-white/10" aria-label="Cancel transfer">✕</button>
+      </div>
+    </div>
+    <div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
+      <div class="h-full w-0 rounded-full bg-[#0b57d0] transition-[width] duration-150" data-bar></div>
+    </div>
+    <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#5f6368] dark:text-[#9aa0a6]">
+      <span class="truncate" data-meta>${totalBytes ? `0 B / ${esc(formatSize(totalBytes))}` : 'Starting…'}</span>
+      <span class="shrink-0 font-medium" data-status>0%</span>
+    </div>
+  `;
+  els.uploadList.prepend(li);
+
+  const bar = li.querySelector('[data-bar]');
+  const statusEl = li.querySelector('[data-status]');
+  const metaEl = li.querySelector('[data-meta]');
+  const pauseBtn = li.querySelector('[data-t-pause]');
+  const cancelBtn = li.querySelector('[data-t-cancel]');
+
+  let finished = false;
+  const controller = window.TGTransfers.createController();
+
+  const row = {
+    li,
+    controller,
+    update({ loaded = 0, total = totalBytes, pct = 0, rate = 0, eta = 0, note = '' } = {}) {
+      if (finished) return;
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      bar.style.width = `${clamped}%`;
+      statusEl.textContent = controller.isPaused() ? 'Paused' : `${clamped}%`;
+      if (note) {
+        metaEl.textContent = note;
+      } else {
+        const bits = [];
+        if (total > 0) bits.push(`${formatSize(loaded)} / ${formatSize(total)}`);
+        else if (loaded > 0) bits.push(formatSize(loaded));
+        const spd = window.TGTransfers.formatSpeed(rate);
+        if (spd) bits.push(spd);
+        const etaStr = window.TGTransfers.formatEta(eta);
+        if (etaStr) bits.push(etaStr);
+        if (bits.length) metaEl.textContent = bits.join(' · ');
+      }
+    },
+    finish(ok, text) {
+      if (finished) return;
+      finished = true;
+      li.dataset.done = '1';
+      activeTransfers.delete(row);
+      bar.style.width = '100%';
+      bar.style.background = ok ? '#188038' : '#b3261e';
+      statusEl.textContent = ok ? '100%' : '';
+      metaEl.textContent = text;
+      metaEl.className = ok ? 'truncate text-[#188038] dark:text-[#81c995]' : 'truncate text-[#b3261e] dark:text-[#f2b8b5]';
+      pauseBtn?.remove();
+      cancelBtn?.remove();
+    },
+  };
+
+  activeTransfers.add(row);
+  if (pauseBtn) {
+    pauseBtn.addEventListener('click', () => {
+      if (finished) return;
+      if (controller.isPaused()) {
+        controller.resume();
+        pauseBtn.textContent = 'Pause';
+        metaEl.textContent = 'Resuming…';
+      } else {
+        controller.pause();
+        pauseBtn.textContent = 'Resume';
+        statusEl.textContent = 'Paused';
+        metaEl.textContent = 'Paused · progress saved';
+      }
+    });
+  }
+  cancelBtn.addEventListener('click', () => {
+    if (finished) return;
+    controller.cancel();
+  });
+
+  return row;
+}
+
+els.btnUploadClear.addEventListener('click', () => {
+  els.uploadList.querySelectorAll('li[data-done="1"]').forEach((li) => li.remove());
+  if (!els.uploadList.children.length) els.uploadPanel.hidden = true;
+});
+els.btnUploadClose.addEventListener('click', () => { els.uploadPanel.hidden = true; });
+
 function cleanSegment(s) { return String(s || '').replace(/[\\/]+/g, ' ').replace(/\s+/g, ' ').trim(); }
 function targetFor(file, folderUpload, overridePath = null) {
   const base = overridePath !== null ? overridePath : (state.mode === 'drive' ? state.currentPath : '');
@@ -2232,111 +2375,118 @@ function targetFor(file, folderUpload, overridePath = null) {
 
 async function uploadOne(file, folderPath) {
   const chatId = String(state.storageChatId || '');
-  if (!chatId) { finishUploadRow(file, false, 'No storage chat selected'); return false; }
+  const row = createTransferRow({
+    kind: 'upload',
+    name: file.name,
+    totalBytes: file.size,
+    pausable: file.size > CHUNK_SIZE,
+  });
+
+  if (!chatId) { row.finish(false, 'No storage chat selected'); return false; }
   const fileName = cleanFileName(file.name);
-  if (!fileName) { finishUploadRow(file, false, 'Invalid file name'); return false; }
+  if (!fileName) { row.finish(false, 'Invalid file name'); return false; }
   const cleanFolder = cleanPath(folderPath || '');
-  if (cleanFolder === null) { finishUploadRow(file, false, 'Invalid folder path'); return false; }
+  if (cleanFolder === null) { row.finish(false, 'Invalid folder path'); return false; }
   const mimeType = file.type || 'application/octet-stream';
 
-  if (file.size <= CHUNK_SIZE) {
-    const res = await tgUploadDocument({
-      chatId, blob: file, fileName, caption: fileName,
-      onProgress: (loaded, total) => { if (total > 0) updateUploadRow(file, Math.min(99, Math.round((loaded / total) * 100))); },
-    });
-    if (!res.ok) { finishUploadRow(file, false, res.error || 'Upload failed'); return false; }
-    const doc = res.result?.document || {};
-    if (!doc.file_id) { finishUploadRow(file, false, 'Telegram did not return a file ID'); return false; }
-    if (cleanFolder) ensureFolderLocal(cleanFolder);
-    state.files.unshift({
-      id: makeId(), file_name: fileName, folder_path: cleanFolder,
-      file_id: String(doc.file_id), file_size: Number(doc.file_size || file.size),
-      mime_type: mimeType, message_id: Number(res.result?.message_id) || 0,
-      chat_id: chatId, uploaded_at: nowIso(), chunk_count: 0, chunk_manifest: null,
-    });
-    await writeDriveCache();
-    finishUploadRow(file, true, 'Done');
-    return true;
-  }
+  row.controller.onProgress = (p) => row.update(p);
 
-  const chunkCount = Math.ceil(file.size / CHUNK_SIZE);
-  const manifest = [];
-  for (let i = 0; i < chunkCount; i++) {
-    const start = i * CHUNK_SIZE;
-    const end = Math.min(file.size, start + CHUNK_SIZE);
-    const chunk = file.slice(start, end);
-    const res = await tgUploadDocument({
-      chatId, blob: chunk, fileName, caption: `${fileName} part ${i + 1}/${chunkCount}`,
-      onProgress: (loaded, total) => {
-        const partFrac = total > 0 ? loaded / total : 0;
-        updateUploadRow(file, Math.min(99, Math.round(((i + partFrac) / chunkCount) * 100)));
+  try {
+    const result = await window.TGTransfers.runResumableUpload({
+      workerUrl: WORKER_URL,
+      token: state.token,
+      tokenHash: state.tokenHash,
+      chatId,
+      file,
+      fileName,
+      folderPath: cleanFolder,
+      controller: row.controller,
+      onDeleteMessage: (msgId) => {
+        tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: msgId }, maxAttempts: 1 }).catch(() => {});
       },
     });
-    if (!res.ok || !res.result?.document?.file_id) {
-      for (const sent of manifest) {
-        if (sent.telegram_message_id) {
-          tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: sent.telegram_message_id }, maxAttempts: 1 }).catch(() => {});
-        }
-      }
-      finishUploadRow(file, false, res.error || 'Upload failed');
-      return false;
-    }
-    const doc = res.result.document;
-    manifest.push({
-      chunk_index: i,
-      telegram_file_id: String(doc.file_id),
-      telegram_message_id: Number(res.result.message_id) || 0,
-      chunk_size: Number(doc.file_size || (end - start)),
+    if (cleanFolder) ensureFolderLocal(cleanFolder);
+    state.files.unshift({
+      id: makeId(),
+      file_name: fileName,
+      folder_path: cleanFolder,
+      file_id: result.file_id,
+      file_size: result.file_size,
+      mime_type: mimeType,
+      message_id: result.message_id,
+      chat_id: chatId,
+      uploaded_at: nowIso(),
+      chunk_count: result.chunk_count,
+      chunk_manifest: result.chunk_manifest,
     });
-    updateUploadRow(file, Math.min(99, Math.round(((i + 1) / chunkCount) * 100)));
+    await writeDriveCache();
+    row.finish(true, 'Uploaded');
+    return true;
+  } catch (e) {
+    if (e?.name === 'AbortError') {
+      row.finish(false, 'Cancelled');
+    } else {
+      const hint = file.size > CHUNK_SIZE ? ' · re-select file to resume' : '';
+      row.finish(false, `${e.message || 'Upload failed'}${hint}`);
+    }
+    return false;
   }
-
-  if (cleanFolder) ensureFolderLocal(cleanFolder);
-  state.files.unshift({
-    id: makeId(), file_name: fileName, folder_path: cleanFolder,
-    file_id: '', file_size: file.size, mime_type: mimeType, message_id: 0,
-    chat_id: chatId, uploaded_at: nowIso(), chunk_count: manifest.length, chunk_manifest: manifest,
-  });
-  await writeDriveCache();
-  finishUploadRow(file, true, 'Done');
-  return true;
 }
 
-const uploadRows = new Map();
-function ensureUploadRow(file) {
-  if (uploadRows.has(file)) return uploadRows.get(file);
-  const li = document.createElement('li');
-  li.innerHTML = `<div class="flex items-center justify-between gap-3 text-sm"><span class="min-w-0 truncate font-medium">${esc(file.name)}</span><span class="shrink-0 text-[#80868b]" data-status>0%</span></div><div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/15"><div class="h-full w-0 rounded-full bg-[#0b57d0] transition-[width]" data-bar></div></div>`;
-  els.uploadList.appendChild(li);
-  const row = { li, bar: li.querySelector('[data-bar]'), status: li.querySelector('[data-status]') };
-  uploadRows.set(file, row); return row;
-}
-function updateUploadRow(file, pct) {
-  const row = ensureUploadRow(file);
-  row.bar.style.width = `${pct}%`; row.status.textContent = `${pct}%`;
-}
-function finishUploadRow(file, ok, text) {
-  const row = ensureUploadRow(file);
-  row.bar.style.width = '100%';
-  row.bar.style.background = ok ? '#188038' : '#b3261e';
-  row.status.textContent = text; row.status.className = ok ? '' : 'shrink-0 text-[#b3261e] dark:text-[#f2b8b5]';
-}
 async function queueUploads(fileList, folderUpload = false, targetOverride = null) {
   const files = [...fileList];
   if (!files.length || !state.appActive) return;
-  els.uploadPanel.hidden = false; uploadRows.clear(); els.uploadList.innerHTML = '';
   let successes = 0; let failures = 0;
+
+  const smallFiles = [];
+  const largeFiles = [];
   for (const file of files) {
-    ensureUploadRow(file);
-    if (file.size === 0) { finishUploadRow(file, false, "Empty files aren't supported"); failures++; continue; }
+    if (file.size === 0) {
+      const row = createTransferRow({ kind: 'upload', name: file.name, totalBytes: 0, pausable: false });
+      row.finish(false, "Empty files aren't supported");
+      failures++;
+    } else if (file.size <= CHUNK_SIZE) {
+      smallFiles.push(file);
+    } else {
+      largeFiles.push(file);
+    }
+  }
+
+  // Upload small files with up to 3 concurrent workers (huge speedup for folder uploads).
+  if (smallFiles.length) {
+    let idx = 0;
+    const smallWorker = async () => {
+      while (idx < smallFiles.length) {
+        const f = smallFiles[idx++];
+        const ok = await uploadOne(f, targetFor(f, folderUpload, targetOverride));
+        if (ok) { successes++; renderAll(); } else failures++;
+      }
+    };
+    const concurrency = Math.min(window.TGTransfers.MAX_UPLOAD_CONCURRENCY || 3, smallFiles.length);
+    await Promise.all(Array.from({ length: concurrency }, () => smallWorker()));
+  }
+
+  // Upload large files one at a time (each already runs its own 3-way parallel chunk pool).
+  for (const file of largeFiles) {
     const ok = await uploadOne(file, targetFor(file, folderUpload, targetOverride));
     if (ok) { successes++; renderAll(); } else failures++;
   }
+
   if (successes) await syncIndexBestEffort();
-  if (!failures) setTimeout(() => { els.uploadPanel.hidden = true; toast(successes === 1 ? 'File uploaded' : `${successes} files uploaded`); }, 900);
-  else toast(failures === 1 ? "One upload didn't work" : `${failures} uploads didn't work`, 6000);
+  if (!failures) {
+    toast(successes === 1 ? 'File uploaded' : `${successes} files uploaded`);
+    if (activeTransfers.size === 0) {
+      setTimeout(() => {
+        if (activeTransfers.size === 0 && !els.uploadList.querySelector('li[data-done="0"]')) {
+          els.uploadPanel.hidden = true;
+          els.uploadList.innerHTML = '';
+        }
+      }, 2200);
+    }
+  } else {
+    toast(failures === 1 ? "One upload didn't finish" : `${failures} uploads didn't finish`, 6000);
+  }
 }
-els.btnUploadClose.addEventListener('click', () => { els.uploadPanel.hidden = true; });
 els.uploadInput.addEventListener('change', () => { queueUploads(els.uploadInput.files); els.uploadInput.value = ''; });
 els.folderInput.addEventListener('change', () => { queueUploads(els.folderInput.files, true); els.folderInput.value = ''; });
 els.btnEmptyUpload.addEventListener('click', () => els.uploadInput.click());

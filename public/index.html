@@ -103,7 +103,7 @@
           </div>
           <p id="setup-error" class="mt-3 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
           <button id="btn-validate" type="button" class="mt-5 h-12 w-full rounded-full bg-[#0b57d0] text-base font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-60">Continue</button>
-          <p class="mt-5 text-xs leading-5 text-[#80868b]">Your token stays in this tab. No file size limit — large files are uploaded in 16 MiB chunks. Use the same bot token on another device to restore your drive.</p>
+          <p class="mt-5 text-xs leading-5 text-[#80868b]">Your token stays in this tab. No file size limit — large files upload in parallel 19 MiB resumable chunks. Use the same bot token on another device to restore your drive.</p>
         </div>
 
         <div id="setup-step-2" hidden>
@@ -276,15 +276,21 @@
   <input id="folder-input" type="file" multiple webkitdirectory directory class="hidden" />
 
   <div id="drag-overlay" class="pointer-events-none fixed inset-3 z-[70] hidden place-items-center rounded-[2rem] border-2 border-dashed border-[#0b57d0] bg-white/80 backdrop-blur-sm dark:bg-black/60" aria-hidden="true">
-    <div class="text-center"><p class="text-2xl font-medium">Drop to upload</p><p class="mt-1 text-sm text-[#5f6368] dark:text-[#9aa0a6]">No size limit · uploaded in 16 MiB chunks</p></div>
+    <div class="text-center"><p class="text-2xl font-medium">Drop to upload</p><p class="mt-1 text-sm text-[#5f6368] dark:text-[#9aa0a6]">No size limit · parallel 19 MiB resumable chunks</p></div>
   </div>
 
   <div id="menu" class="menu-card" role="menu" hidden></div>
   <div id="toast" class="fixed bottom-24 left-1/2 z-[120] w-[min(92vw,28rem)] -translate-x-1/2 rounded-xl bg-[#202124] px-4 py-3.5 text-sm text-white shadow-2xl md:bottom-6 dark:bg-[#e8eaed] dark:text-[#202124]" role="status" aria-live="polite" hidden></div>
 
-  <section id="upload-panel" class="fixed bottom-20 right-3 z-[75] w-[min(92vw,22rem)] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10 md:bottom-5 md:right-5 dark:bg-[#2b2b2b] dark:ring-white/10" aria-label="Uploads" hidden>
-    <div class="flex items-center justify-between px-4 py-3"><h2 class="font-medium">Uploading</h2><button id="btn-upload-close" type="button" class="icon-btn !size-9" aria-label="Close uploads"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-    <ul id="upload-list" class="max-h-64 space-y-3 overflow-y-auto px-4 pb-4"></ul>
+  <section id="upload-panel" class="fixed bottom-20 right-3 z-[75] w-[min(94vw,25rem)] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10 md:bottom-5 md:right-5 dark:bg-[#2b2b2b] dark:ring-white/10" aria-label="Transfers" hidden>
+    <div class="flex items-center justify-between gap-2 border-b border-black/5 px-4 py-2.5 dark:border-white/10">
+      <h2 class="text-sm font-medium">Transfers</h2>
+      <div class="flex items-center gap-1">
+        <button id="btn-upload-clear" type="button" class="rounded-full px-2.5 py-1 text-xs font-medium text-[#5f6368] hover:bg-black/5 dark:text-[#9aa0a6] dark:hover:bg-white/10">Clear done</button>
+        <button id="btn-upload-close" type="button" class="icon-btn !size-8" aria-label="Close transfers"><svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+    </div>
+    <ul id="upload-list" class="max-h-72 space-y-3 overflow-y-auto px-4 py-3"></ul>
   </section>
 
   <!-- Dialogs -->
@@ -413,6 +419,7 @@
   </div>
 
   <script src="./config.js"></script>
+  <script src="./transfers.js"></script>
   <script src="./viewer.js"></script>
   <script src="./app.js"></script>
 </body>
