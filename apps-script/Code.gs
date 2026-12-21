@@ -21,9 +21,11 @@
  *     in Script Properties as SPREADSHEET_ID) stores metadata in the sheets
  *     `bot_config`, `files` and `folders`.
  *   - Chunked uploads are sent one 4 MiB chunk per request (as separate
- *     Telegram documents, so files up to 2 GB work around Telegram's 50 MB
- *     sendDocument / 20 MB getFile limits); an in-flight manifest lives in
- *     CacheService until the final chunk is committed to the `files` sheet.
+ *     Telegram documents, so files of any size work around Telegram's 50 MB
+ *     sendDocument / 20 MB getFile limits). There is no application-level
+ *     file-size cap. In-flight uploads live in the `uploads` sheet and each
+ *     chunk's Telegram file_id is stored as a row in the `chunks` sheet as it
+ *     arrives, so manifests are not limited by Sheets cell or cache limits.
  *   - After every metadata change a JSON index document
  *     (telegram-cloud-index.json) is sent to the storage chat and pinned.
  *     bot.restore rebuilds the Sheets metadata from that pinned document
@@ -33,9 +35,9 @@
  */
 
 var TELEGRAM_API_BASE = 'https://api.telegram.org/bot{token}/{method}';
-var MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024;  // 2 GB (files are split into 4 MiB chunks)
-var CHUNK_SIZE = 4 * 1024 * 1024;             // 4 MiB per chunk request
-var MAX_CHUNKS = Math.ceil(MAX_FILE_SIZE / CHUNK_SIZE);
+var CHUNK_SIZE = 4 * 1024 * 1024;             // 4 MiB per chunk request (no total file-size cap)
+var TG_MAX_RETRIES = 4;                       // automatic retries on Telegram 429s
+var TG_MAX_RETRY_WAIT_MS = 30000;             // cap per-retry sleep
 var SPREADSHEET_PROP = 'SPREADSHEET_ID';
 var UPLOAD_CACHE_TTL = 21600;           // 6 hours (CacheService maximum)
 var DONE_CACHE_TTL = 600;               // remember completed uploads for retries
@@ -48,7 +50,12 @@ var SHEETS = {
   bot_config: ['bot_token_hash', 'bot_username', 'storage_chat_id', 'chat_title', 'updated_at',
                'index_message_id', 'index_file_id', 'index_updated_at'],
   files: ['id', 'bot_token_hash', 'file_name', 'folder_path', 'file_id', 'file_size',
-          'mime_type', 'message_id', 'chat_id', 'uploaded_at', 'chunk_count', 'chunk_manifest'],
+          'mime_type', 'message_id', 'chat_id', 'uploaded_at', 'chunk_count', 'chunk_manifest',
+          'upload_id'],
+  chunks: ['bot_token_hash', 'file_id', 'upload_id', 'chunk_index', 'telegram_file_id',
+           'telegram_message_id', 'chunk_size', 'uploaded_at'],
+  uploads: ['bot_token_hash', 'upload_id', 'file_id', 'file_name', 'file_size', 'chunk_count',
+            'folder_path', 'mime_type', 'chat_id', 'created_at', 'next_index'],
   folders: ['bot_token_hash', 'path', 'created_at']
 };
 
@@ -62,7 +69,7 @@ var TOKEN_SEARCH_RE = /\d{5,16}:[A-Za-z0-9_-]{20,}/;
 function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) || '';
   if (!action || action === 'ping') {
-    return jsonOut_({ ok: true, service: 'telegram-cloud', version: '1.1.0' });
+    return jsonOut_({ ok: true, service: 'telegram-cloud', version: '1.2.0' });
   }
   return jsonOut_({ ok: false, error: 'Use POST with a JSON body: {"action": "..."}' });
 }
@@ -80,7 +87,7 @@ function doPost(e) {
 function dispatch_(action, body) {
   switch (action) {
     case 'ping':
-      return { ok: true, service: 'telegram-cloud', version: '1.1.0' };
+      return { ok: true, service: 'telegram-cloud', version: '1.2.0' };
     case 'bot.validate':
       return handleBotValidate_(body);
     case 'bot.chats':
@@ -247,6 +254,29 @@ function parseTgResponse_(resp, token) {
   };
 }
 
+function tgFetchWithRetry_(url, options, token) {
+  for (var attempt = 0; attempt <= TG_MAX_RETRIES; attempt++) {
+    var resp;
+    try {
+      resp = UrlFetchApp.fetch(url, options);
+    } catch (err) {
+      return { resp: null, error: friendlyTelegramError_(0, null, token) };
+    }
+    if (resp.getResponseCode() !== 429 || attempt >= TG_MAX_RETRIES) {
+      return { resp: resp, error: null };
+    }
+    // Telegram rate limiting: honour parameters.retry_after and retry.
+    var retryAfter = 1;
+    try {
+      var parsed = JSON.parse(resp.getContentText());
+      retryAfter = Number(parsed && parsed.parameters && parsed.parameters.retry_after) || 1;
+    } catch (err) {}
+    var waitMs = Math.min(Math.max(retryAfter, 1) * 1000, TG_MAX_RETRY_WAIT_MS);
+    try { Utilities.sleep(waitMs); } catch (sleepErr) {}
+  }
+  return { resp: null, error: friendlyTelegramError_(429, null, token) };
+}
+
 function tgGet_(token, method, params) {
   var url = TELEGRAM_API_BASE.replace('{token}', token).replace('{method}', method);
   if (params) {
@@ -258,28 +288,20 @@ function tgGet_(token, method, params) {
     });
     if (pairs.length) url += '?' + pairs.join('&');
   }
-  var resp;
-  try {
-    resp = UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
-  } catch (err) {
-    return { ok: false, error: friendlyTelegramError_(0, null, token) };
-  }
-  return parseTgResponse_(resp, token);
+  var fetched = tgFetchWithRetry_(url, { method: 'get', muteHttpExceptions: true }, token);
+  if (!fetched.resp) return { ok: false, error: fetched.error };
+  return parseTgResponse_(fetched.resp, token);
 }
 
 function tgPost_(token, method, data) {
   var url = TELEGRAM_API_BASE.replace('{token}', token).replace('{method}', method);
-  var resp;
-  try {
-    resp = UrlFetchApp.fetch(url, {
-      method: 'post',
-      payload: data || {},
-      muteHttpExceptions: true
-    });
-  } catch (err) {
-    return { ok: false, error: friendlyTelegramError_(0, null, token) };
-  }
-  return parseTgResponse_(resp, token);
+  var fetched = tgFetchWithRetry_(url, {
+    method: 'post',
+    payload: data || {},
+    muteHttpExceptions: true
+  }, token);
+  if (!fetched.resp) return { ok: false, error: fetched.error };
+  return parseTgResponse_(fetched.resp, token);
 }
 
 function fetchTelegramFile_(token, tgFileId) {
@@ -387,13 +409,17 @@ function appendRows_(name, objs) {
   if (!objs || !objs.length) return;
   var headers = SHEETS[name];
   var sheet = ensureSheet_(getSpreadsheet_(), name, headers);
-  var values = objs.map(function (obj) {
-    return headers.map(function (h) {
-      var v = obj[h];
-      return (v === undefined || v === null) ? '' : v;
+  var batchSize = 2000;
+  for (var start = 0; start < objs.length; start += batchSize) {
+    var batch = objs.slice(start, start + batchSize);
+    var values = batch.map(function (obj) {
+      return headers.map(function (h) {
+        var v = obj[h];
+        return (v === undefined || v === null) ? '' : v;
+      });
     });
-  });
-  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+    sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+  }
 }
 
 function updateRow_(sheet, headers, rowIndex, obj) {
@@ -406,9 +432,26 @@ function updateRow_(sheet, headers, rowIndex, obj) {
 
 function deleteRows_(sheet, rowIndices) {
   var unique = {};
-  rowIndices.forEach(function (r) { unique[r] = true; });
-  var sorted = Object.keys(unique).map(Number).sort(function (a, b) { return b - a; });
-  sorted.forEach(function (r) { if (r > 1) sheet.deleteRow(r); });
+  rowIndices.forEach(function (r) { unique[Number(r)] = true; });
+  var sorted = Object.keys(unique).map(Number)
+    .filter(function (r) { return r > 1; })
+    .sort(function (a, b) { return a - b; });
+  // Delete contiguous runs in one call (bottom-up) to stay fast for large manifests.
+  var runs = [];
+  var i = 0;
+  while (i < sorted.length) {
+    var start = sorted[i];
+    var end = start;
+    while (i + 1 < sorted.length && sorted[i + 1] === end + 1) {
+      i++;
+      end = sorted[i];
+    }
+    runs.push([start, end - start + 1]);
+    i++;
+  }
+  runs.reverse().forEach(function (run) {
+    sheet.deleteRows(run[0], run[1]);
+  });
 }
 
 function deleteRowsWhere_(name, predicate) {
@@ -442,6 +485,52 @@ function manifestOfRow_(row) {
   } catch (err) {
     return [];
   }
+}
+
+function chunkRowToEntry_(r) {
+  return {
+    chunk_index: Number(r.chunk_index) || 0,
+    telegram_file_id: String(r.telegram_file_id || ''),
+    telegram_message_id: Number(r.telegram_message_id) || 0,
+    chunk_size: Number(r.chunk_size) || 0
+  };
+}
+
+// Returns a file's chunk manifest from the chunks sheet, falling back to the
+// legacy JSON `chunk_manifest` cell for files created before the chunks sheet.
+function manifestForFile_(h, row) {
+  if (!row) return [];
+  var legacy = manifestOfRow_(row);
+  if (legacy.length) return legacy;
+  var fileId = String(row.id || '');
+  if (!fileId) return [];
+  var t = readTable_('chunks');
+  var out = [];
+  for (var i = 0; i < t.rows.length; i++) {
+    var r = t.rows[i];
+    if (String(r.bot_token_hash) === h && String(r.file_id) === fileId) {
+      out.push(chunkRowToEntry_(r));
+    }
+  }
+  out.sort(function (a, b) { return a.chunk_index - b.chunk_index; });
+  return out;
+}
+
+function chunksGroupedByFile_(h) {
+  var t = readTable_('chunks');
+  var grouped = {};
+  for (var i = 0; i < t.rows.length; i++) {
+    var r = t.rows[i];
+    if (String(r.bot_token_hash) !== h) continue;
+    var fid = String(r.file_id || '');
+    if (!fid) continue;
+    if (!grouped[fid]) grouped[fid] = [];
+    grouped[fid].push(chunkRowToEntry_(r));
+  }
+  Object.keys(grouped).forEach(function (fid) {
+    grouped[fid].sort(function (a, b) { return a.chunk_index - b.chunk_index; });
+  });
+  return grouped;
 }
 
 function findConfig_(h) {
@@ -622,10 +711,14 @@ function buildIndexPayload_(h) {
   var cfg = findConfig_(h);
   var filesTable = readTable_('files');
   var foldersTable = readTable_('folders');
+  var chunksByFile = chunksGroupedByFile_(h);
   var files = filesTable.rows
     .filter(function (r) { return String(r.bot_token_hash) === h; })
     .map(function (r) {
       var manifest = manifestOfRow_(r);
+      if (!manifest.length && chunksByFile[String(r.id || '')]) {
+        manifest = chunksByFile[String(r.id || '')];
+      }
       return {
         id: String(r.id || ''),
         file_name: String(r.file_name || ''),
@@ -829,6 +922,8 @@ function restoreFromTelegram_(token, h, chatId) {
   withLock_(function () {
     deleteRowsWhere_('files', function (r) { return String(r.bot_token_hash) === h; });
     deleteRowsWhere_('folders', function (r) { return String(r.bot_token_hash) === h; });
+    deleteRowsWhere_('chunks', function (r) { return String(r.bot_token_hash) === h; });
+    deleteRowsWhere_('uploads', function (r) { return String(r.bot_token_hash) === h; });
     appendRows_('files', files.map(function (f) {
       return {
         id: f.id,
@@ -842,9 +937,27 @@ function restoreFromTelegram_(token, h, chatId) {
         chat_id: f.chat_id,
         uploaded_at: f.uploaded_at || now,
         chunk_count: f.chunk_count,
-        chunk_manifest: f.chunk_manifest ? JSON.stringify(f.chunk_manifest) : ''
+        chunk_manifest: '',
+        upload_id: ''
       };
     }));
+    var chunkRows = [];
+    files.forEach(function (f) {
+      if (!f.chunk_manifest) return;
+      f.chunk_manifest.forEach(function (m) {
+        chunkRows.push({
+          bot_token_hash: h,
+          file_id: f.id,
+          upload_id: '',
+          chunk_index: Number(m.chunk_index) || 0,
+          telegram_file_id: String(m.telegram_file_id || ''),
+          telegram_message_id: Number(m.telegram_message_id) || 0,
+          chunk_size: Number(m.chunk_size) || 0,
+          uploaded_at: f.uploaded_at || now
+        });
+      });
+    });
+    appendRows_('chunks', chunkRows);
     appendRows_('folders', folders.map(function (f) {
       return { bot_token_hash: h, path: f.path, created_at: f.created_at || now };
     }));
@@ -904,7 +1017,8 @@ function handleFilesList_(body) {
       };
     })
     .sort(function (a, b) { return String(b.uploaded_at).localeCompare(String(a.uploaded_at)); });
-  return { ok: true, files: files, limit_mb: Math.floor(MAX_FILE_SIZE / (1024 * 1024)) };
+  // limit_mb is null when the backend imposes no logical file-size cap.
+  return { ok: true, files: files, limit_mb: null };
 }
 
 function handleFoldersList_(body) {
@@ -935,7 +1049,7 @@ function handleFoldersCreate_(body) {
 function deleteFileTelegram_(token, fileRow) {
   var chatId = fileRow.chat_id;
   if (!chatId) return;
-  var manifest = manifestOfRow_(fileRow);
+  var manifest = manifestForFile_(tokenHash_(token), fileRow);
   if (manifest.length) {
     manifest
       .slice()
@@ -984,6 +1098,9 @@ function handleFoldersDelete_(body) {
   withLock_(function () {
     deleteRowsWhere_('files', function (r) {
       return String(r.bot_token_hash) === h && fileIds[String(r.id)] === true;
+    });
+    deleteRowsWhere_('chunks', function (r) {
+      return String(r.bot_token_hash) === h && fileIds[String(r.file_id)] === true;
     });
     deleteRowsWhere_('folders', function (r) {
       return String(r.bot_token_hash) === h && pathIsUnder_(String(r.path || ''), path);
@@ -1120,7 +1237,7 @@ function handleFilesRename_(body) {
 
   // Best effort: keep Telegram captions in sync.
   if (updated.chat_id) {
-    var manifest = manifestOfRow_(updated);
+    var manifest = manifestForFile_(h, updated);
     if (manifest.length) {
       manifest.forEach(function (m) {
         if (m.telegram_message_id) {
@@ -1164,6 +1281,9 @@ function handleFilesDelete_(body) {
     deleteRowsWhere_('files', function (r) {
       return String(r.id) === String(fileId) && String(r.bot_token_hash) === h;
     });
+    deleteRowsWhere_('chunks', function (r) {
+      return String(r.file_id) === String(fileId) && String(r.bot_token_hash) === h;
+    });
   });
   syncIndexBestEffort_(token, h);
   return { ok: true };
@@ -1172,6 +1292,33 @@ function handleFilesDelete_(body) {
 /* ------------------------------------------------------------------------- */
 /* Action: files.upload (chunked; one Telegram document per chunk)           */
 /* ------------------------------------------------------------------------- */
+
+function doneUploadResponse_(row) {
+  return {
+    ok: true,
+    done: true,
+    file: {
+      id: String(row.id),
+      file_name: String(row.file_name),
+      folder_path: String(row.folder_path || ''),
+      file_size: Number(row.file_size) || 0,
+      mime_type: String(row.mime_type || 'application/octet-stream'),
+      telegram_file_id: '',
+      uploaded_at: String(row.uploaded_at || ''),
+      chunked: true,
+      chunk_count: Number(row.chunk_count) || 0
+    }
+  };
+}
+
+function findFileByUploadId_(h, uploadId) {
+  var t = readTable_('files');
+  for (var i = 0; i < t.rows.length; i++) {
+    var r = t.rows[i];
+    if (String(r.bot_token_hash) === h && String(r.upload_id || '') === uploadId) return r;
+  }
+  return null;
+}
 
 function handleFilesUpload_(body) {
   var auth = requireToken_(body);
@@ -1182,27 +1329,23 @@ function handleFilesUpload_(body) {
   var fileName = cleanFileName_(body.file_name);
   if (!fileName) return { ok: false, error: 'valid file_name required' };
 
-  var fileSize = parseInt(body.file_size, 10);
-  if (!isFinite(fileSize) || fileSize <= 0) {
+  var fileSize = Number(body.file_size);
+  if (!isFinite(fileSize) || fileSize <= 0 || Math.floor(fileSize) !== fileSize ||
+      fileSize > 9007199254740991) {
     return { ok: false, error: 'valid non-empty file_size required' };
   }
-  if (fileSize > MAX_FILE_SIZE) {
-    return {
-      ok: false,
-      error: 'file too large. Maximum file size is ' +
-             Math.floor(MAX_FILE_SIZE / (1024 * 1024)) + ' MB'
-    };
-  }
-  var chunkCount = parseInt(body.chunk_count, 10);
-  if (!isFinite(chunkCount) || chunkCount < 1 || chunkCount > MAX_CHUNKS) {
+  // No application-level size cap: files are split into as many 4 MiB chunks
+  // as needed, and chunk metadata is stored row-by-row in the chunks sheet.
+  var chunkCount = Number(body.chunk_count);
+  if (!isFinite(chunkCount) || Math.floor(chunkCount) !== chunkCount || chunkCount < 1) {
     return { ok: false, error: 'invalid chunk_count' };
   }
   var expectedChunks = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
   if (chunkCount !== expectedChunks) {
     return { ok: false, error: 'chunk_count mismatch (expected ' + expectedChunks + ')' };
   }
-  var idx = parseInt(body.chunk_index, 10);
-  if (!isFinite(idx) || idx < 0 || idx >= chunkCount) {
+  var idx = Number(body.chunk_index);
+  if (!isFinite(idx) || Math.floor(idx) !== idx || idx < 0 || idx >= chunkCount) {
     return { ok: false, error: 'invalid chunk_index' };
   }
   var uploadId = String(body.upload_id || body.file_id || '').trim();
@@ -1223,65 +1366,115 @@ function handleFilesUpload_(body) {
   var chatId = String(config.storage_chat_id);
 
   var cache = CacheService.getScriptCache();
-  var stateKey = 'tc_up_' + h.slice(0, 20) + '_' + uploadId;
   var doneKey = 'tc_done_' + h.slice(0, 20) + '_' + uploadId;
-
-  var state = null;
-  try {
-    var cached = cache.get(stateKey);
-    if (cached) state = JSON.parse(cached);
-  } catch (err) {
-    state = null;
+  var doneCached = cache.get(doneKey);
+  if (doneCached) {
+    try { return JSON.parse(doneCached); } catch (err) {}
   }
 
-  if (!state) {
-    var doneCached = cache.get(doneKey);
-    if (doneCached) {
-      try { return JSON.parse(doneCached); } catch (err2) {}
+  // Locate the in-flight upload session (persisted in Sheets so arbitrarily
+  // large uploads are not limited by CacheService value/size limits).
+  var uploadsTable = readTable_('uploads');
+  var uploadRow = null;
+  for (var u = 0; u < uploadsTable.rows.length; u++) {
+    var ur = uploadsTable.rows[u];
+    if (String(ur.bot_token_hash) === h && String(ur.upload_id || '') === uploadId) {
+      uploadRow = ur;
+      break;
     }
+  }
+
+  if (!uploadRow) {
+    // Maybe this upload already finalized but the client lost the response.
+    var finalized = findFileByUploadId_(h, uploadId);
+    if (finalized) return doneUploadResponse_(finalized);
     if (idx !== 0) {
       return { ok: false, error: 'upload session expired; send chunk_index 0 first' };
     }
-    state = {
+    var newFileId = Utilities.getUuid();
+    var newUpload = {
+      bot_token_hash: h,
+      upload_id: uploadId,
+      file_id: newFileId,
       file_name: fileName,
       file_size: fileSize,
       chunk_count: chunkCount,
       folder_path: folderPath,
       mime_type: mimeType,
-      manifest: []
+      chat_id: chatId,
+      created_at: nowIso_(),
+      next_index: 0
+    };
+    withLock_(function () {
+      var current = readTable_('uploads');
+      var exists = false;
+      for (var q = 0; q < current.rows.length; q++) {
+        if (String(current.rows[q].bot_token_hash) === h &&
+            String(current.rows[q].upload_id || '') === uploadId) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) appendRow_('uploads', newUpload);
+    });
+    uploadRow = newUpload;
+  } else {
+    if (String(uploadRow.file_name) !== fileName ||
+        Number(uploadRow.file_size) !== fileSize ||
+        Number(uploadRow.chunk_count) !== chunkCount ||
+        String(uploadRow.folder_path || '') !== folderPath) {
+      return { ok: false, error: 'upload metadata changed mid-upload' };
+    }
+  }
+
+  var fileId = String(uploadRow.file_id || '');
+  if (!fileId) return { ok: false, error: 'upload session is corrupted (missing file id)' };
+  var nextIndex = Number(uploadRow.next_index) || 0;
+
+  if (idx > nextIndex) {
+    return {
+      ok: false,
+      error: 'chunk index out of order (expected ' + nextIndex + ', got ' + idx + ')'
     };
   }
 
-  if (Number(state.chunk_count) !== chunkCount || Number(state.file_size) !== fileSize) {
-    return { ok: false, error: 'upload metadata changed mid-upload' };
-  }
-
-  // Idempotent retry: if this chunk was already stored, don't resend it.
-  var existingEntry = null;
-  for (var e = 0; e < state.manifest.length; e++) {
-    if (Number(state.manifest[e].chunk_index) === idx) {
-      existingEntry = state.manifest[e];
-      break;
+  if (idx < nextIndex) {
+    // Idempotent retry of a chunk we already stored.
+    var existing = null;
+    var chunkTable = readTable_('chunks');
+    for (var c = 0; c < chunkTable.rows.length; c++) {
+      var cr = chunkTable.rows[c];
+      if (String(cr.bot_token_hash) === h && String(cr.file_id) === fileId &&
+          Number(cr.chunk_index) === idx) {
+        existing = cr;
+        break;
+      }
     }
-  }
-
-  if (!existingEntry) {
-    if (idx !== state.manifest.length) {
-      return {
-        ok: false,
-        error: 'chunk index out of order (expected ' + state.manifest.length + ', got ' + idx + ')'
-      };
+    if (!existing) {
+      return { ok: false, error: 'chunk state missing for index ' + idx };
     }
+    if (idx < chunkCount - 1) return { ok: true, done: false, chunk_index: idx };
+  } else {
+    // New chunk: upload it to Telegram and persist its manifest row.
     var bytes;
     try {
       bytes = Utilities.base64Decode(body.data);
     } catch (err) {
       return { ok: false, error: 'invalid base64 chunk data' };
     }
-    var blob = Utilities.newBlob(bytes, state.mime_type, state.file_name);
+    var expectedLen = idx < chunkCount - 1
+      ? CHUNK_SIZE
+      : fileSize - idx * CHUNK_SIZE;
+    if (bytes.length !== expectedLen) {
+      return {
+        ok: false,
+        error: 'chunk size mismatch (expected ' + expectedLen + ' bytes, got ' + bytes.length + ')'
+      };
+    }
+    var blob = Utilities.newBlob(bytes, uploadRow.mime_type, uploadRow.file_name);
     var caption = chunkCount > 1
-      ? state.file_name + ' part ' + (idx + 1) + '/' + chunkCount
-      : state.file_name;
+      ? uploadRow.file_name + ' part ' + (idx + 1) + '/' + chunkCount
+      : uploadRow.file_name;
     var result = tgPost_(token, 'sendDocument', {
       chat_id: chatId,
       caption: caption,
@@ -1295,72 +1488,87 @@ function handleFilesUpload_(body) {
     if (!doc.file_id) {
       return { ok: false, error: 'telegram did not return a document file_id' };
     }
-    existingEntry = {
+    appendRow_('chunks', {
+      bot_token_hash: h,
+      file_id: fileId,
+      upload_id: uploadId,
       chunk_index: idx,
       telegram_file_id: doc.file_id,
       telegram_message_id: message.message_id,
-      chunk_size: doc.file_size || bytes.length
-    };
-    state.manifest.push(existingEntry);
+      chunk_size: doc.file_size || bytes.length,
+      uploaded_at: nowIso_()
+    });
+    uploadRow.next_index = idx + 1;
+    if (idx < chunkCount - 1) {
+      withLock_(function () {
+        var ut = readTable_('uploads');
+        for (var q = 0; q < ut.rows.length; q++) {
+          var cur = ut.rows[q];
+          if (String(cur.bot_token_hash) === h && String(cur.upload_id || '') === uploadId) {
+            cur.next_index = idx + 1;
+            updateRow_(ut.sheet, ut.headers, cur._row, cur);
+            break;
+          }
+        }
+      });
+      return { ok: true, done: false, chunk_index: idx };
+    }
   }
 
-  if (idx < chunkCount - 1) {
-    cache.put(stateKey, JSON.stringify(state), UPLOAD_CACHE_TTL);
-    return { ok: true, done: false, chunk_index: idx };
-  }
+  if (idx < chunkCount - 1) return { ok: true, done: false, chunk_index: idx };
 
-  // ---- Final chunk: verify manifest and commit metadata ----
-  if (state.manifest.length !== chunkCount) {
+  // ---- Final chunk: verify manifest from the chunks sheet and commit ----
+  var allChunksTable = readTable_('chunks');
+  var manifest = [];
+  for (var k = 0; k < allChunksTable.rows.length; k++) {
+    var row = allChunksTable.rows[k];
+    if (String(row.bot_token_hash) === h && String(row.file_id) === fileId) {
+      manifest.push(chunkRowToEntry_(row));
+    }
+  }
+  manifest.sort(function (a, b) { return a.chunk_index - b.chunk_index; });
+  if (manifest.length !== chunkCount) {
     return { ok: false, error: 'upload incomplete: missing chunks' };
   }
-  var manifest = state.manifest.slice().sort(function (a, b) {
-    return Number(a.chunk_index) - Number(b.chunk_index);
-  });
   for (var m = 0; m < manifest.length; m++) {
-    if (Number(manifest[m].chunk_index) !== m) {
+    if (manifest[m].chunk_index !== m) {
       return { ok: false, error: 'upload incomplete: missing chunk ' + m };
     }
   }
 
-  var fileId = Utilities.getUuid();
   var uploadedAt = nowIso_();
   var fileRow = {
     id: fileId,
     bot_token_hash: h,
-    file_name: state.file_name,
-    folder_path: state.folder_path || '',
+    file_name: uploadRow.file_name,
+    folder_path: uploadRow.folder_path || '',
     file_id: '',
     file_size: fileSize,
-    mime_type: state.mime_type,
+    mime_type: uploadRow.mime_type,
     message_id: 0,
     chat_id: chatId,
     uploaded_at: uploadedAt,
     chunk_count: chunkCount,
-    chunk_manifest: JSON.stringify(manifest)
+    chunk_manifest: '',
+    upload_id: uploadId
   };
+  var committedRow = fileRow;
   withLock_(function () {
-    if (fileRow.folder_path) ensureFolder_(h, fileRow.folder_path);
-    appendRow_('files', fileRow);
+    var existingFile = findFileByUploadId_(h, uploadId);
+    if (existingFile) {
+      committedRow = existingFile;
+    } else {
+      if (fileRow.folder_path) ensureFolder_(h, fileRow.folder_path);
+      appendRow_('files', fileRow);
+    }
+    deleteRowsWhere_('uploads', function (r) {
+      return String(r.bot_token_hash) === h && String(r.upload_id || '') === uploadId;
+    });
   });
   syncIndexBestEffort_(token, h, chatId);
 
-  var response = {
-    ok: true,
-    done: true,
-    file: {
-      id: fileId,
-      file_name: state.file_name,
-      folder_path: state.folder_path || '',
-      file_size: fileSize,
-      mime_type: state.mime_type,
-      telegram_file_id: '',
-      uploaded_at: uploadedAt,
-      chunked: true,
-      chunk_count: chunkCount
-    }
-  };
+  var response = doneUploadResponse_(committedRow);
   try { cache.put(doneKey, JSON.stringify(response), DONE_CACHE_TTL); } catch (err3) {}
-  try { cache.remove(stateKey); } catch (err4) {}
   return response;
 }
 
@@ -1386,7 +1594,7 @@ function handleFilesDownload_(body) {
   if (!row) return { ok: false, error: 'file not found' };
 
   var chunkCount = Number(row.chunk_count) || 0;
-  var manifest = manifestOfRow_(row);
+  var manifest = manifestForFile_(h, row);
   var fileMeta = {
     file_name: row.file_name,
     mime_type: row.mime_type || 'application/octet-stream',

@@ -37,10 +37,12 @@ keep serving the old code.
 ## What it creates
 
 - A Google Spreadsheet named **Telegram Cloud Metadata** in your Drive with
-  sheets `bot_config`, `files`, and `folders`. Its id is stored in the script's
-  Properties as `SPREADSHEET_ID`. Each bot token's metadata is isolated by
-  `sha256(bot token)`, so anyone can use the same deployment with their own
-  token. **The bot token itself is never stored** — only its hash.
+  sheets `bot_config`, `files`, `chunks`, `uploads`, and `folders` (existing
+  spreadsheets are upgraded automatically with the new sheets/columns). Its id
+  is stored in the script's Properties as `SPREADSHEET_ID`. Each bot token's
+  metadata is isolated by `sha256(bot token)`, so anyone can use the same
+  deployment with their own token. **The bot token itself is never stored** —
+  only its hash.
 - A pinned JSON index document (`telegram-cloud-index.json`) in each storage
   chat, updated after every metadata change. If the spreadsheet is lost (or
   you log in with the same bot token against a fresh deployment), the backend
@@ -55,10 +57,13 @@ keep serving the old code.
 - Apps Script has request/response size limits and Telegram's Bot API allows
   at most 50 MB per uploaded document / 20 MB per `getFile` download, so
   uploads are sent in **4 MiB chunks** (`files.upload`). Each chunk is uploaded
-  to Telegram as a separate document; the manifest is kept in Apps Script's
-  cache until the final chunk commits a row to the `files` sheet. Logical
-  files up to **2 GB** (512 chunks) are supported; the manifest maps every
-  chunk's Telegram `file_id`.
+  to Telegram as a separate document and its Telegram `file_id` is written as a
+  row in the `chunks` sheet immediately; in-flight upload metadata lives in the
+  `uploads` sheet. **There is no application-level file-size cap** (the API
+  reports `limit_mb: null`), and manifests are not limited by Sheets' 50,000
+  character cell limit or CacheService's 100 KB value limit. On the final chunk
+  the row is committed to `files`, the upload row is removed, and every chunk
+  in the `chunks` sheet maps back to the file.
 - Downloads (`files.download`) return base64 data. Chunked files are fetched
   one chunk per request (`part=0..chunk_count-1`) and reassembled into a Blob
   in the browser, so the bot token never appears in a file URL.
@@ -81,9 +86,14 @@ keep serving the old code.
 
 - Apps Script quotas apply (6-minute execution limit per request, daily URL
   Fetch quota). Because each request handles a single chunk, a 2 GB upload
-  takes 512 requests; 50 MB is 13 requests.
+  takes 512 requests; 50 MB is 13 requests; there is no upper cap beyond time,
+  quotas, and Telegram's flood control (HTTP 429 responses are retried
+  automatically with `retry_after` backoff).
 - The pinned index is a single JSON document, so it must fit within Telegram's
-  20 MB `getFile` limit (thousands of files with manifests).
+  20 MB `getFile` limit; each chunk adds a ~150-byte manifest entry, leaving
+  room for roughly 100k+ chunks across a drive.
+- Downloading a huge file in Apps Script mode loads all reassembled parts in
+  browser memory; desktop browsers are recommended for multi-GB downloads.
 - Keep the deployment access set to **Anyone**; otherwise the browser cannot
   reach it from GitHub Pages.
 - Unused/quota errors are returned as `{ "ok": false, "error": "..." }` with
@@ -109,5 +119,5 @@ Then copy the printed deployment URL ending in `/exec` into `public/config.js`.
 curl -L -X POST "$WEB_APP_URL" \
   -H 'Content-Type: text/plain;charset=utf-8' \
   --data '{"action":"ping"}'
-# {"ok":true,"service":"telegram-cloud","version":"1.1.0"}
+# {"ok":true,"service":"telegram-cloud","version":"1.2.0"}
 ```

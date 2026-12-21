@@ -38,14 +38,14 @@ const els = {
 const SESSION_KEY = 'telegram-cloud-session-v1';
 const VIEW_KEY = 'tg-view-mode-v2';
 const THEME_KEY = 'tg-theme-pref';
-const MAX_MB = 2048;
 // Telegram Bot API single-document limit; larger files use chunked uploads.
+// The backend imposes no logical file-size limit (limit_mb is null).
 const SINGLE_UPLOAD_LIMIT = 50 * 1024 * 1024;
 
 const state = {
   token: '', bot: null, storageChatId: null, storageChatTitle: null,
   files: [], explicitFolders: [], currentPath: '', mode: 'drive', query: '',
-  view: 'grid', limitMB: MAX_MB, appActive: false,
+  view: 'grid', limitMB: null, appActive: false,
 };
 let toastTimer = null;
 let menuItems = [];
@@ -68,7 +68,7 @@ function validName(name) {
 function formatSize(bytes) {
   if (bytes == null) return '—';
   if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   let size = bytes; let i = 0;
   while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
   return `${size >= 10 || i === 0 ? Math.round(size) : size.toFixed(1)} ${units[i]}`;
@@ -320,7 +320,7 @@ async function fetchFiles() {
   const json = await backendFiles();
   if (!json.ok) throw new Error(json.error || 'Could not load your files.');
   state.files = (json.files || []).map((f) => ({ ...f, folder_path: f.folder_path || '' }));
-  state.limitMB = json.limit_mb || MAX_MB;
+  state.limitMB = (typeof json.limit_mb === 'number' && json.limit_mb > 0) ? json.limit_mb : null;
 }
 async function fetchFolders() {
   const json = await backendFolders();
@@ -905,6 +905,21 @@ function makeUploadId() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '');
   return `u${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
 }
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function retryableUploadError(msg) {
+  return /network|rate limit|too many|try again|timeout|timed out|temporarily/i.test(String(msg || ''));
+}
+async function gasUploadChunkWithRetry(params) {
+  let last = { ok: false, error: 'Network problem' };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      last = await gasCall('files.upload', params);
+    } catch (err) { last = { ok: false, error: 'Network problem' }; }
+    if (last.ok || !retryableUploadError(last.error)) return last;
+    await sleepMs(1000 * Math.pow(2, attempt));
+  }
+  return last;
+}
 async function uploadOneGas(file, folderPath) {
   const chunkCount = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const uploadId = makeUploadId();
@@ -914,19 +929,16 @@ async function uploadOneGas(file, folderPath) {
     let b64;
     try { b64 = await blobToBase64(chunk); }
     catch (err) { finishUploadRow(file, false, err.message || 'Could not read the file.'); return false; }
-    let json;
-    try {
-      json = await gasCall('files.upload', {
-        upload_id: uploadId,
-        chunk_index: i,
-        chunk_count: chunkCount,
-        file_name: file.name,
-        file_size: file.size,
-        folder_path: folderPath || '',
-        mime_type: mimeType,
-        data: b64,
-      });
-    } catch (err) { json = { ok: false, error: 'Network problem' }; }
+    const json = await gasUploadChunkWithRetry({
+      upload_id: uploadId,
+      chunk_index: i,
+      chunk_count: chunkCount,
+      file_name: file.name,
+      file_size: file.size,
+      folder_path: folderPath || '',
+      mime_type: mimeType,
+      data: b64,
+    });
     if (!json.ok) { finishUploadRow(file, false, json.error || 'Upload failed'); return false; }
     updateUploadRow(file, Math.round(((i + 1) / chunkCount) * 100));
   }
@@ -967,10 +979,15 @@ async function uploadOneFlaskChunked(file, folderPath) {
   const mimeType = file.type || 'application/octet-stream';
   for (let i = 0; i < chunkCount; i++) {
     const chunk = file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE));
-    const json = await uploadChunkFlask(chunk, {
-      file, fileName: file.name, uploadId, fileSize: file.size,
-      index: i, chunkCount, folderPath, mimeType,
-    });
+    let json = { ok: false, error: 'Network problem' };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      json = await uploadChunkFlask(chunk, {
+        file, fileName: file.name, uploadId, fileSize: file.size,
+        index: i, chunkCount, folderPath, mimeType,
+      });
+      if (json.ok || !retryableUploadError(json.error)) break;
+      await sleepMs(1000 * Math.pow(2, attempt));
+    }
     if (!json.ok) { finishUploadRow(file, false, json.error || 'Upload failed'); return false; }
     updateUploadRow(file, Math.round(((i + 1) / chunkCount) * 100));
   }
@@ -1021,7 +1038,7 @@ async function queueUploads(fileList, folderUpload = false, targetOverride = nul
   let successes = 0; let failures = 0;
   for (const file of files) {
     ensureUploadRow(file);
-    if (file.size > state.limitMB * 1024 * 1024) {
+    if (state.limitMB && file.size > state.limitMB * 1024 * 1024) {
       finishUploadRow(file, false, `Too big · max ${state.limitMB} MB`); failures++; continue;
     }
     if (file.size === 0) {

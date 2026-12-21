@@ -17,7 +17,7 @@ A self-hosted cloud storage that turns your **Telegram account** (via a Telegram
 | `getFile` (download) | **20 MB** per file |
 | `getUpdates` | only recent chats (last ~24h) |
 
-Files are uploaded in **4 MiB chunks**, each stored as its own Telegram document. That keeps every Telegram request well below both the 50 MB upload and 20 MB download limits, so the app supports logical files up to **2 GB** each (the limit returned by the API as `limit_mb: 2048`). A 2 GB file becomes 512 documents in the storage chat. The legacy single-request Flask route still accepts up to 50 MB; bigger files use the chunked route automatically.
+Files are uploaded in **4 MiB chunks**, each stored as its own Telegram document. That keeps every Telegram request well below both the 50 MB upload and 20 MB download limits. **There is no application-level limit on the logical file size** — the API reports `limit_mb: null` (unlimited), and a file is split into as many chunks as needed. The legacy single-request Flask route still accepts up to 50 MB per request; larger files use the chunked route automatically. Telegram rate limits (HTTP 429 with `retry_after`) are retried automatically with backoff.
 
 ## Restore on another device / deployment
 
@@ -25,7 +25,8 @@ Files are uploaded in **4 MiB chunks**, each stored as its own Telegram document
 - **Fresh backend (new server with an empty SQLite DB, or a new Apps Script project):** paste the same bot token, choose the storage chat, and the backend automatically reads the pinned `telegram-cloud-index.json` from that chat and rebuilds the drive metadata (files, folders, chunk manifests). You can also trigger this anytime from the account menu → **Restore from Telegram**.
 - **Pinning:** Telegram allows bots to pin messages in private chats. In a group/channel the bot must be an admin with pin rights (`can_pin_messages` / `can_edit_messages`). If pinning fails, uploads still work and metadata stays in the backend, but there is no pinned index to restore from a fresh backend.
 - **Choosing the chat on a fresh backend:** `getUpdates` only lists chats with recent activity, so on a brand-new backend if your chat doesn't appear, open your bot in Telegram, send `/start` (or any message), then tap **Refresh**.
-- The index tracks the latest metadata snapshot; one pinned JSON document can be up to Telegram's 20 MB `getFile` download limit (thousands of files).
+- The index tracks the latest metadata snapshot; one pinned JSON document must fit within Telegram's 20 MB `getFile` download limit. Because each chunk adds a small manifest entry (~150 bytes), one index can cover very large drives/files (hundreds of GB), but a drive whose combined chunk metadata exceeds ~20 MB of JSON is the one remaining restore-size ceiling.
+- Practical limits are backend/browser resources rather than a fixed file-size cap: Apps Script quotas/time (each 4 MiB chunk is one request), Telegram flood control, browser memory for downloads (GAS reassembles chunks in the browser), and Flask server bandwidth/streaming.
 
 ## Quick start
 
@@ -116,11 +117,12 @@ Apps Script Web App in `apps-script/`.
 
 In Apps Script mode the frontend talks to one JSON endpoint (`action` +
 `token` in a `text/plain` POST body to avoid CORS preflight), uploads files in
-4 MiB chunks (each sent to Telegram as a document, up to 2 GB per file), and
-downloads chunked files as base64 parts reassembled in the browser. Metadata
-lives in an auto-created Google Spreadsheet keyed by `sha256(bot token)`, and
-is mirrored to a pinned `telegram-cloud-index.json` document in each storage
-chat for restore. The bot token is never stored (only its SHA-256 hash).
+4 MiB chunks (each sent to Telegram as a document, with no file-size cap),
+and downloads chunked files as base64 parts reassembled in the browser.
+Metadata lives in an auto-created Google Spreadsheet keyed by
+`sha256(bot token)` (`bot_config`, `files`, `chunks`, `uploads`, `folders`
+sheets), and is mirrored to a pinned `telegram-cloud-index.json` document in
+each storage chat for restore. The bot token is never stored (only its SHA-256 hash).
 Because `service-worker.js` uses relative paths and the frontend uses relative
 asset URLs, it works both at a domain root and under a project path such as
 `/<repo>/`.
@@ -135,7 +137,7 @@ asset URLs, it works both at a domain root and under a project path such as
 | GET | `/api/bot/config` | Get selected storage chat |
 | GET | `/api/files` | List stored files for a token |
 | POST | `/api/upload` | Upload a file (multipart/form-data) into a folder |
-| POST | `/api/upload?split=1` | Chunked upload (4 MiB chunks, each stored as a Telegram document; up to 2 GB) |
+| POST | `/api/upload?split=1` | Chunked upload (4 MiB chunks, each stored as a Telegram document; unlimited file size) |
 | GET | `/api/download/:id` | Proxy download from Telegram (`?inline=1` for preview) |
 | DELETE | `/api/files/:id` | Delete file from Telegram + metadata |
 | GET | `/api/folders` | List explicit folders for a token |

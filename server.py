@@ -23,8 +23,8 @@ Telegram Bot API limits (as of this writing):
 
 To go beyond those limits, files are uploaded in 4 MiB chunks, each stored as
 its own Telegram document (the manifest is kept in metadata and each chunk is
-well under both the upload and download limits). The app supports files up to
-2 GB this way.
+well under both the upload and download limits). There is no application-level
+limit on the logical file size.
 
 Every metadata change also writes a small JSON index document to the storage
 chat and pins it. If the local database is lost (or the same bot token is used
@@ -39,7 +39,7 @@ POST   /api/bot/select-chat- pick the storage chat/channel for a bot
 GET    /api/bot/config     - get the selected storage chat for a token
 GET    /api/files          - list stored files for a token
 POST   /api/upload         - upload a file (multipart/form-data)
-POST   /api/upload?split=1 - chunked upload (4 MiB chunks, up to 2 GB)
+POST   /api/upload?split=1 - chunked upload (4 MiB chunks, unlimited size)
 GET    /api/download/<id>  - proxy download from Telegram
 DELETE /api/files/<id>     - delete a file from Telegram + local metadata
 POST   /api/restore        - rebuild metadata from the pinned Telegram index
@@ -55,10 +55,10 @@ Run
 import os
 import re
 import json
-import math
 import hashlib
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -78,14 +78,11 @@ TELEGRAM_API_BASE = 'https://api.telegram.org/bot{token}/{method}'
 
 # Single Bot API document upload limit (legacy non-chunked upload route).
 SINGLE_UPLOAD_MAX = 50 * 1024 * 1024
-# Maximum logical file size. Large files are split into 4 MiB chunks, each sent
-# as a separate Telegram document, which works around both the 50 MB upload
-# limit and the 20 MB getFile download limit of the Bot API.
-MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024  # 2 GB
 # Chunk size used by the chunked upload protocol (4 MiB). Each chunk is
 # uploaded to Telegram as a separate document and reassembled on download.
+# There is no application-level cap on the logical file size: files larger than
+# SINGLE_UPLOAD_MAX are split into as many 4 MiB chunks as needed.
 CHUNK_SIZE = 4 * 1024 * 1024
-MAX_CHUNKS = max(1, math.ceil(MAX_FILE_SIZE / CHUNK_SIZE))
 
 # Telegram-backed metadata index (used to restore the drive on a fresh server).
 INDEX_FILE_NAME = 'telegram-cloud-index.json'
@@ -325,23 +322,38 @@ def friendly_telegram_error(status_code, description, token):
 # ---------------------------------------------------------------------------
 def _tg_request(token, method, http_method, data=None, files=None, params=None):
     url = TELEGRAM_API_BASE.format(token=token, method=method)
-    try:
-        r = requests.request(http_method, url, data=data, files=files,
-                             params=params, timeout=180)
-    except requests.RequestException:
-        return {'ok': False, 'error': friendly_telegram_error(0, None, token)}
-    try:
-        payload = r.json()
-    except ValueError:
-        payload = {}
-    if r.status_code < 400 and payload.get('ok'):
-        return payload
-    # Telegram returns {"ok":false,"description":...} even on 401/404 — parse it
-    # instead of raising, so we never leak the token-bearing URL in str(exc).
-    return {
-        'ok': False,
-        'error': friendly_telegram_error(r.status_code, payload.get('description'), token),
-    }
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        try:
+            r = requests.request(http_method, url, data=data, files=files,
+                                 params=params, timeout=180)
+        except requests.RequestException:
+            return {'ok': False, 'error': friendly_telegram_error(0, None, token)}
+        try:
+            payload = r.json()
+        except ValueError:
+            payload = {}
+        if r.status_code < 400 and payload.get('ok'):
+            return payload
+        # Telegram rate limiting (429) carries parameters.retry_after; retry
+        # automatically so large multi-chunk uploads survive flood control.
+        if r.status_code == 429 and attempt < max_attempts - 1:
+            retry_after = 1
+            params_obj = payload.get('parameters') if isinstance(payload, dict) else None
+            if isinstance(params_obj, dict):
+                try:
+                    retry_after = int(params_obj.get('retry_after') or 1)
+                except (TypeError, ValueError):
+                    retry_after = 1
+            time.sleep(max(1, min(retry_after, 30)))
+            continue
+        # Telegram returns {"ok":false,"description":...} even on 401/404 — parse it
+        # instead of raising, so we never leak the token-bearing URL in str(exc).
+        return {
+            'ok': False,
+            'error': friendly_telegram_error(r.status_code, payload.get('description'), token),
+        }
+    return {'ok': False, 'error': friendly_telegram_error(429, None, token)}
 
 
 def tg_get(token, method, params=None):
@@ -909,7 +921,8 @@ def list_files():
     conn.close()
 
     files = [dict(r) for r in rows]
-    return jsonify({'ok': True, 'files': files, 'limit_mb': MAX_FILE_SIZE // (1024 * 1024)})
+    # limit_mb is null when the backend imposes no logical file-size cap.
+    return jsonify({'ok': True, 'files': files, 'limit_mb': None})
 
 
 def _cleanup_chunk_upload(key, token=None, delete_remote=False):
@@ -948,19 +961,15 @@ def _handle_chunked_upload(token):
         return jsonify({'ok': False, 'error': 'valid file_size required'}), 400
     if total_size < 0:
         return jsonify({'ok': False, 'error': 'invalid file_size'}), 400
-    if total_size > MAX_FILE_SIZE:
-        return jsonify({
-            'ok': False,
-            'error': f'file too large. Maximum file size is {MAX_FILE_SIZE // (1024 * 1024)} MB'
-        }), 413
 
-    expected_chunks = max(1, math.ceil(total_size / CHUNK_SIZE)) if total_size else 1
+    # Integer ceiling avoids float precision loss for very large files.
+    expected_chunks = max(1, (total_size + CHUNK_SIZE - 1) // CHUNK_SIZE) if total_size else 1
     try:
         chunk_count = int(request.form.get('chunk_count', expected_chunks))
         idx = int(request.form.get('chunk_index', ''))
     except (TypeError, ValueError):
         return jsonify({'ok': False, 'error': 'missing or invalid chunk_index/chunk_count'}), 400
-    if chunk_count != expected_chunks:
+    if chunk_count < 1 or chunk_count != expected_chunks:
         return jsonify({
             'ok': False,
             'error': f'chunk_count mismatch (expected {expected_chunks})'
