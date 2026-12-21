@@ -30,6 +30,50 @@
 </head>
 
 <body class="min-h-dvh bg-[#f8fafd] font-sans text-[#1f1f1f] antialiased dark:bg-[#131314] dark:text-[#e3e3e3]">
+  <!-- Shared Link Landing View (?share=<id>) -->
+  <main id="share-view" hidden class="flex min-h-dvh items-center justify-center px-4 py-10">
+    <section class="w-full max-w-lg rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="share-view-title">
+      <div class="mb-6 flex items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <span class="grid size-11 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
+            <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
+          </span>
+          <div>
+            <h1 id="share-view-title" class="text-xl font-medium tracking-tight">Shared file</h1>
+            <p class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Telegram Cloud</p>
+          </div>
+        </div>
+        <button id="btn-share-home" type="button" class="rounded-full px-3.5 py-2 text-sm font-medium text-[#0b57d0] hover:bg-[#0b57d0]/10 dark:text-[#a8c7fa]">My Drive</button>
+      </div>
+
+      <div id="share-view-loading" class="grid place-items-center py-12"><span class="spinner" aria-label="Loading"></span></div>
+
+      <div id="share-view-card" hidden>
+        <div class="flex items-center gap-4 rounded-2xl bg-[#f0f4f9] p-4 dark:bg-white/5">
+          <span id="share-file-icon" class="shrink-0"></span>
+          <div class="min-w-0 flex-1">
+            <p id="share-file-name" class="truncate text-base font-medium"></p>
+            <p id="share-file-meta" class="mt-0.5 text-xs text-[#5f6368] dark:text-[#9aa0a6]"></p>
+          </div>
+        </div>
+        <div id="share-file-badges" class="mt-3 flex flex-wrap gap-2 text-xs"></div>
+        <div class="mt-6 flex flex-wrap gap-2.5">
+          <button id="btn-share-preview" type="button" class="h-11 flex-1 rounded-full bg-[#0b57d0] px-5 text-sm font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open in browser</button>
+          <button id="btn-share-download" type="button" class="h-11 flex-1 rounded-full border border-[#747775] px-5 text-sm font-medium transition hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/10">Download</button>
+        </div>
+        <button id="btn-share-save" type="button" class="mt-3 h-11 w-full rounded-full bg-[#d3e3fd] px-5 text-sm font-medium text-[#041e49] transition hover:bg-[#c2d7fa] disabled:opacity-50 dark:bg-[#004a77] dark:text-[#d3e3fd] dark:hover:bg-[#005a91]">Save to My Drive</button>
+      </div>
+
+      <div id="share-view-error" hidden class="py-4 text-center">
+        <p id="share-error-msg" class="text-sm text-[#5f6368] dark:text-[#9aa0a6]"></p>
+        <div class="mt-5 flex flex-wrap justify-center gap-2">
+          <button id="btn-share-signin" type="button" hidden class="h-11 rounded-full bg-[#0b57d0] px-6 text-sm font-medium text-white hover:bg-[#0842a0]">Sign in with your bot</button>
+          <button id="btn-share-switch" type="button" hidden class="h-11 rounded-full border border-[#747775] px-5 text-sm font-medium hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/10">Switch bot</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
   <!-- Setup -->
   <main id="setup-view" class="flex min-h-dvh items-center justify-center px-4 py-10">
     <section class="w-full max-w-md rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="setup-title">
@@ -42,6 +86,10 @@
           <p class="text-sm text-[#5f6368] dark:text-[#9aa0a6]">Your files in Telegram</p>
         </div>
       </div>
+
+      <p id="setup-share-banner" hidden class="mb-4 rounded-2xl bg-[#edf2fc] px-4 py-3 text-xs text-[#041e49] dark:bg-[#004a77]/50 dark:text-[#d3e3fd]">
+        Sign in with your Telegram bot to open or save the shared file.
+      </p>
 
       <div id="setup-step-1">
         <label for="token-input" class="mb-2 block text-sm font-medium">Bot token</label>
@@ -103,6 +151,11 @@
           <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/></svg>
           <span>My Drive</span>
         </button>
+        <button id="nav-shared" type="button" class="nav-item">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a3.5 3.5 0 0 1 0 6.74"/></svg>
+          <span class="flex-1">Shared</span>
+          <span id="shared-badge" hidden class="rounded-full bg-[#0b57d0] px-2 py-0.5 text-xs font-medium text-white"></span>
+        </button>
         <button id="nav-recent" type="button" class="nav-item">
           <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>
           <span>Recent</span>
@@ -152,7 +205,7 @@
           </div>
           <div class="flex shrink-0 items-center gap-1" role="group" aria-label="View">
             <button id="btn-refresh" type="button" class="icon-btn hide-xs" aria-label="Refresh"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
-            <div class="flex rounded-full bg-[#e9eef6] p-1 dark:bg-white/10" role="group" aria-label="Layout">
+            <div id="layout-toggle" class="flex rounded-full bg-[#e9eef6] p-1 dark:bg-white/10" role="group" aria-label="Layout">
               <button id="view-grid-btn" type="button" class="view-btn" aria-label="Grid view" aria-pressed="false"><svg class="size-5" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
               <button id="view-list-btn" type="button" class="view-btn" aria-label="List view" aria-pressed="false"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
             </div>
@@ -160,6 +213,18 @@
         </div>
 
         <div id="loading" class="grid place-items-center py-24" hidden><span class="spinner" aria-label="Loading"></span></div>
+
+        <!-- Shared View (Shared with me / Shared by me) -->
+        <section id="shared-section" hidden class="mt-5" aria-label="Shared files">
+          <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div class="inline-flex rounded-full bg-[#e9eef6] p-1 dark:bg-white/10" role="tablist">
+              <button id="tab-shared-inbox" type="button" role="tab" aria-selected="true" class="shared-tab is-active">Shared with me</button>
+              <button id="tab-shared-mine" type="button" role="tab" aria-selected="false" class="shared-tab">Shared by me</button>
+            </div>
+            <button id="btn-copy-handle" type="button" class="rounded-full bg-[#edf2fc] px-3.5 py-1.5 text-xs font-medium text-[#041e49] hover:bg-[#d3e3fd] dark:bg-white/10 dark:text-[#d3e3fd] dark:hover:bg-white/15"></button>
+          </div>
+          <div id="shared-list"></div>
+        </section>
 
         <section id="content" aria-label="Files">
           <div id="folders-section" hidden>
@@ -180,10 +245,11 @@
       </main>
 
       <nav id="mobile-nav" class="fixed inset-x-0 bottom-0 z-30 border-t border-[#dde3ea] bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden dark:bg-[#1f1f1f]/95 dark:border-white/10" aria-label="Primary">
-        <div class="mx-auto grid max-w-md grid-cols-4 px-2">
+        <div class="mx-auto grid max-w-md grid-cols-5 px-1">
           <button id="m-nav-drive" type="button" class="mobile-nav-btn is-active"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/></svg><span>Home</span></button>
-          <button id="m-nav-recent" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg><span>Recent</span></button>
+          <button id="m-nav-shared" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a3.5 3.5 0 0 1 0 6.74"/></svg><span>Shared</span></button>
           <button id="m-nav-new" type="button" class="mobile-nav-btn"><span class="grid size-11 -translate-y-3 place-items-center rounded-full bg-[#0b57d0] text-white shadow-lg"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></span><span class="-mt-3">New</span></button>
+          <button id="m-nav-recent" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg><span>Recent</span></button>
           <button id="m-nav-menu" type="button" class="mobile-nav-btn"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span>Menu</span></button>
         </div>
       </nav>
@@ -198,7 +264,7 @@
   </div>
 
   <div id="menu" class="menu-card" role="menu" hidden></div>
-  <div id="toast" class="fixed bottom-24 left-1/2 z-[80] w-[min(92vw,28rem)] -translate-x-1/2 rounded-xl bg-[#202124] px-4 py-3.5 text-sm text-white shadow-2xl md:bottom-6 dark:bg-[#e8eaed] dark:text-[#202124]" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="fixed bottom-24 left-1/2 z-[120] w-[min(92vw,28rem)] -translate-x-1/2 rounded-xl bg-[#202124] px-4 py-3.5 text-sm text-white shadow-2xl md:bottom-6 dark:bg-[#e8eaed] dark:text-[#202124]" role="status" aria-live="polite" hidden></div>
 
   <section id="upload-panel" class="fixed bottom-20 right-3 z-[75] w-[min(92vw,22rem)] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10 md:bottom-5 md:right-5 dark:bg-[#2b2b2b] dark:ring-white/10" aria-label="Uploads" hidden>
     <div class="flex items-center justify-between px-4 py-3"><h2 class="font-medium">Uploading</h2><button id="btn-upload-close" type="button" class="icon-btn !size-9" aria-label="Close uploads"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
@@ -242,16 +308,84 @@
     </div>
   </div>
 
-  <div id="preview-modal" class="modal-overlay !bg-black/80" hidden>
-    <div class="flex max-h-dvh w-full max-w-4xl flex-col p-3 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+  <!-- Share Modal -->
+  <div id="share-modal" class="modal-overlay" hidden>
+    <form id="share-form" class="modal-card !w-[min(100%,29rem)] max-h-[90dvh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <h2 id="share-modal-title" class="text-xl font-medium">Share file</h2>
+          <p id="share-modal-file" class="mt-0.5 truncate text-sm text-[#5f6368] dark:text-[#9aa0a6]"></p>
+        </div>
+        <button id="btn-share-close" type="button" class="icon-btn !-mr-2 !-mt-1 !size-9" aria-label="Close"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+
+      <fieldset class="mt-4 space-y-2">
+        <legend class="mb-1.5 text-xs font-medium uppercase tracking-wider text-[#80868b]">Who has access</legend>
+        <label class="share-access-opt flex cursor-pointer items-start gap-3 rounded-xl border border-black/15 p-3 dark:border-white/15">
+          <input type="radio" name="share-access" value="anyone" checked class="mt-1 accent-[#0b57d0]" />
+          <span class="min-w-0 text-sm">
+            <strong class="block font-medium">Anyone with the link</strong>
+            <span class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Preview or download without signing in. App users can also Save to My Drive.</span>
+          </span>
+        </label>
+        <label class="share-access-opt flex cursor-pointer items-start gap-3 rounded-xl border border-black/15 p-3 dark:border-white/15">
+          <input type="radio" name="share-access" value="restricted" class="mt-1 accent-[#0b57d0]" />
+          <span class="min-w-0 text-sm">
+            <strong class="block font-medium">Only specific app users</strong>
+            <span class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Only listed Telegram Cloud bot @usernames can open, download, or save. Appears in their Shared tab.</span>
+          </span>
+        </label>
+      </fieldset>
+
+      <div id="share-users-wrap" hidden class="mt-3">
+        <label for="share-users-input" class="mb-1 block text-xs font-medium text-[#5f6368] dark:text-[#9aa0a6]">Recipient bot @usernames (comma or space separated)</label>
+        <input id="share-users-input" type="text" autocomplete="off" spellcheck="false" placeholder="@alice_drive_bot, @bob_cloud_bot" class="h-11 w-full rounded-xl border border-[#747775] bg-transparent px-3.5 text-sm outline-none focus:border-[#0b57d0] dark:border-[#8e918f]" />
+      </div>
+
+      <div class="mt-3 flex items-center justify-between gap-3">
+        <label for="share-expiry" class="text-xs font-medium text-[#5f6368] dark:text-[#9aa0a6]">Link expires</label>
+        <select id="share-expiry" class="h-10 rounded-xl border border-[#747775] bg-transparent px-3 text-sm outline-none focus:border-[#0b57d0] dark:border-[#8e918f] dark:[color-scheme:dark]">
+          <option value="24">In 24 hours</option>
+          <option value="168" selected>In 7 days</option>
+          <option value="720">In 30 days</option>
+          <option value="0">Never</option>
+        </select>
+      </div>
+
+      <p id="share-modal-error" class="mt-2 text-xs text-[#b3261e] dark:text-[#f2b8b5]" role="alert" hidden></p>
+
+      <div id="share-result" hidden class="mt-4 rounded-xl bg-[#edf2fc] p-3 dark:bg-[#004a77]/40">
+        <p class="text-xs font-medium text-[#041e49] dark:text-[#d3e3fd]">Share link ready</p>
+        <div class="mt-1.5 flex items-center gap-2">
+          <input id="share-result-url" type="text" readonly class="h-9 min-w-0 flex-1 rounded-lg bg-white px-2.5 text-xs outline-none dark:bg-[#1f1f1f]" />
+          <button id="btn-share-copy" type="button" class="h-9 shrink-0 rounded-lg bg-[#0b57d0] px-3 text-xs font-medium text-white hover:bg-[#0842a0]">Copy</button>
+        </div>
+      </div>
+
+      <div class="mt-4 flex justify-end gap-2">
+        <button id="btn-share-cancel" type="button" class="dialog-btn">Close</button>
+        <button id="btn-share-create" type="submit" class="dialog-btn-primary">Create link</button>
+      </div>
+
+      <div id="share-existing-wrap" hidden class="mt-5 border-t border-black/10 pt-4 dark:border-white/10">
+        <h3 class="text-xs font-medium uppercase tracking-wider text-[#80868b]">Active links for this file</h3>
+        <div id="share-existing-list" class="mt-2 space-y-2"></div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Multi-Format File Viewer Modal -->
+  <div id="preview-modal" class="modal-overlay !bg-black/85 !p-2 sm:!p-4" hidden>
+    <div class="flex max-h-dvh w-full max-w-5xl flex-col" role="dialog" aria-modal="true" aria-labelledby="preview-title">
       <div class="flex items-center gap-2 pb-3 text-white">
         <h2 id="preview-title" class="min-w-0 flex-1 truncate text-base font-medium">Preview</h2>
+        <div id="preview-toolbar" class="flex items-center gap-1.5"></div>
         <a id="preview-download" href="#" class="rounded-full bg-white/15 px-4 py-2 text-sm font-medium hover:bg-white/25">Download</a>
         <button id="btn-preview-close" type="button" class="icon-btn !text-white" aria-label="Close preview"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
-      <div class="grid min-h-0 flex-1 place-items-center overflow-hidden rounded-2xl bg-black">
-        <img id="preview-img" alt="" class="max-h-[72dvh] w-auto object-contain" hidden />
-        <video id="preview-video" controls playsinline class="max-h-[72dvh] w-full" hidden></video>
+      <div id="preview-stage" class="relative grid min-h-[16rem] max-h-[82dvh] flex-1 place-items-center overflow-hidden rounded-2xl bg-[#18191b]">
+        <div id="preview-loading" class="flex flex-col items-center gap-3 py-16 text-sm text-white/80"><span class="spinner" aria-label="Loading"></span><span id="preview-loading-text">Loading preview…</span></div>
+        <div id="preview-body" class="h-full w-full" hidden></div>
       </div>
     </div>
   </div>
@@ -263,6 +397,7 @@
   </div>
 
   <script src="./config.js"></script>
+  <script src="./viewer.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

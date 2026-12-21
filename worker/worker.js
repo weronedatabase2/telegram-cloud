@@ -1,25 +1,30 @@
 /**
- * Telegram Cloud Storage — Stateless Cloudflare Worker Proxy
- * ==========================================================
+ * Telegram Cloud Storage — Cloudflare Worker Proxy & Encrypted Share Gateway
+ * ==========================================================================
  *
- * A zero-database, streaming CORS proxy between the static PWA frontend
- * (e.g. GitHub Pages) and Telegram's Bot API (`api.telegram.org`).
- *
- * Why a proxy is needed:
- *   Telegram's Bot API (`api.telegram.org/bot...` and `/file/bot...`) does not
- *   return `Access-Control-Allow-Origin` headers, so browsers cannot call it
- *   directly with `fetch()`.
- *
- * Privacy & security:
- *   - Completely stateless: no database, KV, R2, or token storage.
- *   - Bot tokens are passed in the `X-Bot-Token` header (never in URLs).
- *   - Strict allowlist of Bot API methods required by Telegram Cloud.
- *   - Optional `ALLOWED_ORIGINS` env var to restrict CORS to your domain(s).
+ * 1. Streaming CORS proxy between the static PWA frontend (GitHub Pages) and
+ *    Telegram's Bot API (`api.telegram.org`).
+ * 2. Encrypted file-sharing gateway backed by Cloudflare KV (`SHARES_KV`) and
+ *    a Worker secret (`SHARE_SECRET`, AES-256-GCM).
+ *    - Public links ("anyone"): anyone with the URL can preview/download, and
+ *      logged-in app users can copy the file into their own Drive.
+ *    - Restricted shares ("restricted"): only Telegram Cloud users whose
+ *      Telegram-verified bot @username is in `allowed_users` can open,
+ *      download, or save the file — and the share appears in their
+ *      "Shared with me" inbox automatically.
+ *    - Owner bot tokens are AES-256-GCM encrypted at rest in KV and are NEVER
+ *      returned to any recipient.
  *
  * Routes:
- *   GET  / or /ping          Health check
- *   GET|POST /bot/:method    Proxy allowlisted Telegram Bot API methods
- *   GET  /file/:filePath     Stream Telegram file bytes back with CORS headers
+ *   GET  / or /ping             Health check
+ *   GET|POST /bot/:method       Proxy allowlisted Telegram Bot API methods
+ *   GET  /file/:filePath        Stream Telegram file bytes back with CORS
+ *   POST /share/create          Create a public or user-restricted share
+ *   GET  /shares/mine           List active shares created by caller
+ *   GET  /shares/inbox          List active restricted shares shared with caller
+ *   GET  /share/:id             Fetch share metadata (enforces access control)
+ *   GET  /share/:id/file        Stream shared file/chunk bytes (server-side unseal)
+ *   DELETE /share/:id           Revoke a share (owner only)
  */
 
 const ALLOWED_METHODS = new Set([
@@ -34,11 +39,19 @@ const ALLOWED_METHODS = new Set([
 ]);
 
 const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
-const VERSION = '2.0.0';
+const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
+const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
+const VERSION = '2.1.0';
+const IDENTITY_CACHE_TTL_MS = 60 * 1000;
+const MAX_ALLOWED_USERS = 50;
+const MAX_EXPIRY_HOURS = 24 * 365;
+
+// Short-lived per-isolate cache for Telegram getMe verification.
+const identityCache = new Map();
 
 function parseAllowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === 'string' ? env.ALLOWED_ORIGINS.trim() : '';
-  if (!raw || raw === '*') return null; // allow all origins
+  if (!raw || raw === '*') return null;
   const list = raw
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
@@ -49,17 +62,17 @@ function parseAllowedOrigins(env) {
 function resolveCors(request, env) {
   const allowed = parseAllowedOrigins(env);
   const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
+  const baseHeaders = {
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition',
+    'Access-Control-Max-Age': '86400',
+  };
 
   if (!allowed) {
     return {
       allowed: true,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token',
-        'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition',
-        'Access-Control-Max-Age': '86400',
-      },
+      headers: { 'Access-Control-Allow-Origin': '*', ...baseHeaders },
     };
   }
 
@@ -67,16 +80,8 @@ function resolveCors(request, env) {
     return { allowed: false, headers: {} };
   }
 
-  const headers = {
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token',
-    'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition',
-    'Access-Control-Max-Age': '86400',
-    Vary: 'Origin',
-  };
-  if (origin) {
-    headers['Access-Control-Allow-Origin'] = origin;
-  }
+  const headers = { ...baseHeaders, Vary: 'Origin' };
+  if (origin) headers['Access-Control-Allow-Origin'] = origin;
   return { allowed: true, headers };
 }
 
@@ -112,6 +117,602 @@ function isSafeFilePath(filePath) {
   return true;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Crypto & Identity helpers                                                 */
+/* ------------------------------------------------------------------------- */
+
+async function sha256Hex(str) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function importSealKey(secret) {
+  const keyBytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(secret)));
+  return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function sealJson(obj, secret) {
+  const key = await importSealKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+  const combined = new Uint8Array(iv.length + cipher.length);
+  combined.set(iv, 0);
+  combined.set(cipher, iv.length);
+  return bytesToBase64(combined);
+}
+
+async function unsealJson(sealedB64, secret) {
+  const key = await importSealKey(secret);
+  const combined = base64ToBytes(sealedB64);
+  if (combined.length < 13) throw new Error('Corrupted share secret payload');
+  const iv = combined.subarray(0, 12);
+  const cipher = combined.subarray(12);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function randomShareId(len = 12) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const rand = crypto.getRandomValues(new Uint8Array(len * 2));
+  let out = '';
+  for (let i = 0; i < rand.length && out.length < len; i++) {
+    if (rand[i] < 248) out += alphabet[rand[i] % 62];
+  }
+  while (out.length < len) {
+    out += alphabet[crypto.getRandomValues(new Uint8Array(1))[0] % 62];
+  }
+  return out;
+}
+
+function normalizeUsername(raw) {
+  const cleaned = String(raw || '').trim().replace(/^@+/, '').toLowerCase();
+  return USERNAME_RE.test(cleaned) ? cleaned : null;
+}
+
+async function verifyBotIdentity(token) {
+  const hash = await sha256Hex(token);
+  const cached = identityCache.get(hash);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.value;
+  }
+
+  let upstream;
+  try {
+    upstream = await fetch(`https://api.telegram.org/bot${token}/getMe`, { method: 'GET' });
+  } catch (err) {
+    return { ok: false, status: 502, error: 'Could not verify bot identity with Telegram.' };
+  }
+  let payload = {};
+  try { payload = await upstream.json(); } catch (err) {}
+  if (!upstream.ok || !payload.ok || !payload.result) {
+    return { ok: false, status: 401, error: 'Invalid bot token.' };
+  }
+
+  const bot = payload.result;
+  const value = {
+    ok: true,
+    hash,
+    id: bot.id,
+    username: String(bot.username || '').toLowerCase(),
+    rawUsername: String(bot.username || ''),
+    firstName: String(bot.first_name || ''),
+  };
+  if (identityCache.size > 200) identityCache.clear();
+  identityCache.set(hash, { value, expiresAt: Date.now() + IDENTITY_CACHE_TTL_MS });
+  return value;
+}
+
+function isExpired(record) {
+  return Boolean(record?.expires_at && Date.now() > Date.parse(record.expires_at));
+}
+
+function publicShareView(record, isOwner = false) {
+  return {
+    id: record.id,
+    file_internal_id: isOwner ? (record.file_internal_id || null) : undefined,
+    access: record.access,
+    allowed_users: isOwner ? (record.allowed_users || []) : undefined,
+    owner_username: record.owner_username || '',
+    created_at: record.created_at,
+    expires_at: record.expires_at || null,
+    meta: record.meta,
+    is_owner: isOwner,
+  };
+}
+
+function requireSharingConfigured(env, corsHeaders) {
+  if (!env?.SHARES_KV || !env?.SHARE_SECRET) {
+    return jsonResponse(
+      { ok: false, error: 'Sharing is not configured on this Worker (missing SHARES_KV or SHARE_SECRET).' },
+      503,
+      corsHeaders
+    );
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------------- */
+/* KV list helpers (owner index & recipient inbox)                           */
+/* ------------------------------------------------------------------------- */
+
+async function kvReadJson(kv, key, fallback) {
+  const raw = await kv.get(key);
+  if (!raw) return fallback;
+  try { return JSON.parse(raw); } catch (err) { return fallback; }
+}
+
+async function addOwnerShareId(kv, ownerHash, shareId) {
+  const key = `owner:${ownerHash}`;
+  const list = await kvReadJson(kv, key, []);
+  const next = [shareId, ...list.filter((id) => id !== shareId)].slice(0, 500);
+  await kv.put(key, JSON.stringify(next));
+}
+
+async function removeOwnerShareId(kv, ownerHash, shareId) {
+  const key = `owner:${ownerHash}`;
+  const list = await kvReadJson(kv, key, []);
+  const next = list.filter((id) => id !== shareId);
+  if (next.length) await kv.put(key, JSON.stringify(next));
+  else await kv.delete(key);
+}
+
+async function addInboxEntry(kv, username, shareId) {
+  const key = `inbox:${username}`;
+  const list = await kvReadJson(kv, key, []);
+  const next = [shareId, ...list.filter((id) => id !== shareId)].slice(0, 500);
+  await kv.put(key, JSON.stringify(next));
+}
+
+async function removeInboxEntry(kv, username, shareId) {
+  const key = `inbox:${username}`;
+  const list = await kvReadJson(kv, key, []);
+  const next = list.filter((id) => id !== shareId);
+  if (next.length) await kv.put(key, JSON.stringify(next));
+  else await kv.delete(key);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Share endpoint handlers                                                   */
+/* ------------------------------------------------------------------------- */
+
+async function handleShareCreate(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const owner = await verifyBotIdentity(token);
+  if (!owner.ok) {
+    return jsonResponse({ ok: false, error: owner.error }, owner.status || 401, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+
+  const fileName = String(body.file_name || '').trim().slice(0, 255);
+  const fileSize = Number(body.file_size);
+  const mimeType = String(body.mime_type || 'application/octet-stream').slice(0, 255);
+  const chunkCount = Math.max(0, Math.floor(Number(body.chunk_count) || 0));
+  const fileInternalId = String(body.file_internal_id || '').trim().slice(0, 100);
+
+  if (!fileName || !Number.isFinite(fileSize) || fileSize < 0) {
+    return jsonResponse({ ok: false, error: 'Valid file_name and file_size are required' }, 400, corsHeaders);
+  }
+
+  let sealedPayload;
+  if (chunkCount > 0) {
+    if (!Array.isArray(body.chunk_manifest) || body.chunk_manifest.length !== chunkCount) {
+      return jsonResponse({ ok: false, error: 'Valid chunk_manifest is required for chunked files' }, 400, corsHeaders);
+    }
+    const cleanManifest = body.chunk_manifest
+      .map((m, idx) => ({
+        chunk_index: Number.isFinite(Number(m?.chunk_index)) ? Number(m.chunk_index) : idx,
+        telegram_file_id: String(m?.telegram_file_id || '').trim(),
+        chunk_size: Number(m?.chunk_size) || 0,
+      }))
+      .sort((a, b) => a.chunk_index - b.chunk_index);
+    if (cleanManifest.some((m) => !m.telegram_file_id)) {
+      return jsonResponse({ ok: false, error: 'Every chunk must include telegram_file_id' }, 400, corsHeaders);
+    }
+    sealedPayload = { token, file_id: '', chunk_manifest: cleanManifest };
+  } else {
+    const fileId = String(body.file_id || '').trim();
+    if (!fileId) {
+      return jsonResponse({ ok: false, error: 'file_id is required' }, 400, corsHeaders);
+    }
+    sealedPayload = { token, file_id: fileId, chunk_manifest: null };
+  }
+
+  const access = body.access === 'restricted' ? 'restricted' : 'anyone';
+  let allowedUsers = [];
+  if (access === 'restricted') {
+    const rawUsers = Array.isArray(body.allowed_users)
+      ? body.allowed_users
+      : String(body.allowed_users || '').split(/[\s,;]+/);
+    const seen = new Set();
+    for (const raw of rawUsers) {
+      if (!String(raw || '').trim()) continue;
+      const u = normalizeUsername(raw);
+      if (!u) {
+        return jsonResponse(
+          { ok: false, error: `Invalid Telegram bot username: "${String(raw).trim()}". Use usernames like @friend_cloud_bot.` },
+          400,
+          corsHeaders
+        );
+      }
+      if (!seen.has(u)) {
+        seen.add(u);
+        allowedUsers.push(u);
+      }
+    }
+    if (!allowedUsers.length) {
+      return jsonResponse(
+        { ok: false, error: 'Add at least one recipient bot @username for restricted sharing.' },
+        400,
+        corsHeaders
+      );
+    }
+    if (allowedUsers.length > MAX_ALLOWED_USERS) {
+      return jsonResponse(
+        { ok: false, error: `At most ${MAX_ALLOWED_USERS} recipients can be added per share.` },
+        400,
+        corsHeaders
+      );
+    }
+  }
+
+  const expiryHours = Number(body.expires_in_hours) || 0;
+  let expiresAt = null;
+  let kvOptions = undefined;
+  if (expiryHours > 0) {
+    const clampedHours = Math.min(expiryHours, MAX_EXPIRY_HOURS);
+    const ttlSeconds = Math.max(60, Math.round(clampedHours * 3600));
+    expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    kvOptions = { expirationTtl: ttlSeconds };
+  }
+
+  const shareId = randomShareId(12);
+  const sealed = await sealJson(sealedPayload, env.SHARE_SECRET);
+  const record = {
+    v: 1,
+    id: shareId,
+    file_internal_id: fileInternalId,
+    access,
+    allowed_users: allowedUsers,
+    owner_hash: owner.hash,
+    owner_username: owner.rawUsername || owner.username,
+    created_at: new Date().toISOString(),
+    expires_at: expiresAt,
+    meta: {
+      file_name: fileName,
+      file_size: fileSize,
+      mime_type: mimeType,
+      chunk_count: chunkCount,
+    },
+    sealed,
+  };
+
+  await env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(record), kvOptions);
+  await addOwnerShareId(env.SHARES_KV, owner.hash, shareId);
+  if (access === 'restricted') {
+    await Promise.all(allowedUsers.map((u) => addInboxEntry(env.SHARES_KV, u, shareId)));
+  }
+
+  return jsonResponse({ ok: true, share: publicShareView(record, true) }, 201, corsHeaders);
+}
+
+async function authorizeShareAccess(request, record) {
+  const token = extractToken(request);
+  let callerHash = null;
+  let callerIdentity = null;
+  if (token) {
+    callerHash = await sha256Hex(token);
+  }
+  const isOwner = Boolean(callerHash && callerHash === record.owner_hash);
+
+  if (record.access === 'anyone' || isOwner) {
+    return { allowed: true, isOwner };
+  }
+
+  // Restricted share: caller MUST authenticate with a Telegram-verified bot token.
+  if (!token) {
+    return {
+      allowed: false,
+      status: 401,
+      body: {
+        ok: false,
+        auth_required: true,
+        restricted: true,
+        shared_by: record.owner_username || '',
+        error: 'Sign in with your Telegram Cloud bot to open this shared file.',
+      },
+    };
+  }
+
+  callerIdentity = await verifyBotIdentity(token);
+  if (!callerIdentity.ok) {
+    return {
+      allowed: false,
+      status: callerIdentity.status || 401,
+      body: { ok: false, auth_required: true, restricted: true, error: callerIdentity.error },
+    };
+  }
+
+  const allowedList = Array.isArray(record.allowed_users) ? record.allowed_users : [];
+  if (callerIdentity.username && allowedList.includes(callerIdentity.username)) {
+    return { allowed: true, isOwner: false };
+  }
+
+  return {
+    allowed: false,
+    status: 403,
+    body: {
+      ok: false,
+      restricted: true,
+      shared_by: record.owner_username || '',
+      error: `This file was not shared with @${callerIdentity.rawUsername || callerIdentity.username || 'your bot'}.`,
+    },
+  };
+}
+
+async function handleShareGet(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
+  }
+
+  const auth = await authorizeShareAccess(request, record);
+  if (!auth.allowed) {
+    return jsonResponse(auth.body, auth.status, corsHeaders);
+  }
+
+  return jsonResponse({ ok: true, share: publicShareView(record, auth.isOwner) }, 200, corsHeaders);
+}
+
+async function resolveTelegramFilePath(ownerToken, tgFileId) {
+  const url = `https://api.telegram.org/bot${ownerToken}/getFile?file_id=${encodeURIComponent(tgFileId)}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let res;
+    try { res = await fetch(url, { method: 'GET' }); } catch (err) {
+      return { ok: false, status: 502, error: 'Could not reach Telegram.' };
+    }
+    let payload = {};
+    try { payload = await res.json(); } catch (err) {}
+    if (res.ok && payload.ok && payload.result?.file_path) {
+      return { ok: true, filePath: payload.result.file_path };
+    }
+    if (res.status === 429 && attempt < 2) {
+      const wait = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 1, 1), 10);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    return {
+      ok: false,
+      status: res.status === 404 ? 404 : 502,
+      error: 'Could not fetch this shared file from Telegram (it may have been deleted by the owner).',
+    };
+  }
+  return { ok: false, status: 429, error: 'Telegram rate limit reached. Try again in a moment.' };
+}
+
+async function handleShareFile(request, shareId, url, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
+  }
+
+  const auth = await authorizeShareAccess(request, record);
+  if (!auth.allowed) {
+    return jsonResponse(auth.body, auth.status, corsHeaders);
+  }
+
+  let unsealed;
+  try {
+    unsealed = await unsealJson(record.sealed, env.SHARE_SECRET);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
+  }
+
+  const chunkCount = Number(record.meta?.chunk_count) || 0;
+  let tgFileId;
+  if (chunkCount > 0) {
+    const partParam = url.searchParams.get('part');
+    const part = partParam === null ? 0 : parseInt(partParam, 10);
+    const manifest = Array.isArray(unsealed.chunk_manifest) ? unsealed.chunk_manifest : [];
+    if (!Number.isFinite(part) || part < 0 || part >= manifest.length) {
+      return jsonResponse({ ok: false, error: `Invalid chunk part (expected 0..${Math.max(0, manifest.length - 1)})` }, 400, corsHeaders);
+    }
+    tgFileId = manifest[part].telegram_file_id;
+  } else {
+    tgFileId = unsealed.file_id;
+  }
+
+  if (!tgFileId || !unsealed.token) {
+    return jsonResponse({ ok: false, error: 'Shared file metadata is incomplete.' }, 500, corsHeaders);
+  }
+
+  const resolved = await resolveTelegramFilePath(unsealed.token, tgFileId);
+  if (!resolved.ok) {
+    return jsonResponse({ ok: false, error: resolved.error }, resolved.status, corsHeaders);
+  }
+
+  const encodedPath = String(resolved.filePath).split('/').map(encodeURIComponent).join('/');
+  let upstream;
+  try {
+    upstream = await fetch(`https://api.telegram.org/file/bot${unsealed.token}/${encodedPath}`, { method: 'GET' });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: 'Could not download shared file from Telegram.' }, 502, corsHeaders);
+  }
+  if (!upstream.ok) {
+    return jsonResponse(
+      { ok: false, error: 'Telegram could not serve this shared file.' },
+      upstream.status === 404 ? 404 : 502,
+      corsHeaders
+    );
+  }
+
+  const respHeaders = new Headers(corsHeaders);
+  respHeaders.set('Content-Type', record.meta?.mime_type || upstream.headers.get('Content-Type') || 'application/octet-stream');
+  const contentLength = upstream.headers.get('Content-Length');
+  if (contentLength) respHeaders.set('Content-Length', contentLength);
+  respHeaders.set('Cache-Control', 'no-store');
+
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: respHeaders,
+  });
+}
+
+async function handleShareDelete(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'DELETE') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const callerHash = await sha256Hex(token);
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record) {
+    await removeOwnerShareId(env.SHARES_KV, callerHash, shareId);
+    return jsonResponse({ ok: false, error: 'Share not found' }, 404, corsHeaders);
+  }
+  if (record.owner_hash !== callerHash) {
+    return jsonResponse({ ok: false, error: 'Only the owner can revoke this share.' }, 403, corsHeaders);
+  }
+
+  await env.SHARES_KV.delete(`share:${shareId}`);
+  await removeOwnerShareId(env.SHARES_KV, callerHash, shareId);
+  if (Array.isArray(record.allowed_users) && record.allowed_users.length) {
+    await Promise.all(record.allowed_users.map((u) => removeInboxEntry(env.SHARES_KV, u, shareId)));
+  }
+
+  return jsonResponse({ ok: true, revoked: shareId }, 200, corsHeaders);
+}
+
+async function handleSharesMine(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const ownerHash = await sha256Hex(token);
+  const ids = await kvReadJson(env.SHARES_KV, `owner:${ownerHash}`, []);
+  const records = await Promise.all(ids.map((id) => kvReadJson(env.SHARES_KV, `share:${id}`, null)));
+
+  const live = [];
+  const liveIds = [];
+  for (let i = 0; i < ids.length; i++) {
+    const rec = records[i];
+    if (rec && !isExpired(rec) && rec.owner_hash === ownerHash) {
+      live.push(publicShareView(rec, true));
+      liveIds.push(ids[i]);
+    }
+  }
+  if (liveIds.length !== ids.length) {
+    if (liveIds.length) await env.SHARES_KV.put(`owner:${ownerHash}`, JSON.stringify(liveIds));
+    else await env.SHARES_KV.delete(`owner:${ownerHash}`);
+  }
+  live.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return jsonResponse({ ok: true, shares: live }, 200, corsHeaders);
+}
+
+async function handleSharesInbox(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const caller = await verifyBotIdentity(token);
+  if (!caller.ok) {
+    return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
+  }
+  if (!caller.username) {
+    return jsonResponse({ ok: true, username: '', shares: [] }, 200, corsHeaders);
+  }
+
+  const key = `inbox:${caller.username}`;
+  const ids = await kvReadJson(env.SHARES_KV, key, []);
+  const records = await Promise.all(ids.map((id) => kvReadJson(env.SHARES_KV, `share:${id}`, null)));
+
+  const live = [];
+  const liveIds = [];
+  for (let i = 0; i < ids.length; i++) {
+    const rec = records[i];
+    if (rec && !isExpired(rec) && rec.access === 'restricted' &&
+        Array.isArray(rec.allowed_users) && rec.allowed_users.includes(caller.username)) {
+      live.push(publicShareView(rec, rec.owner_hash === caller.hash));
+      liveIds.push(ids[i]);
+    }
+  }
+  if (liveIds.length !== ids.length) {
+    if (liveIds.length) await env.SHARES_KV.put(key, JSON.stringify(liveIds));
+    else await env.SHARES_KV.delete(key);
+  }
+  live.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return jsonResponse({ ok: true, username: caller.rawUsername || caller.username, shares: live }, 200, corsHeaders);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Telegram Bot API & File Proxy                                             */
+/* ------------------------------------------------------------------------- */
+
 async function handleBotProxy(request, method, search, corsHeaders) {
   if (request.method !== 'GET' && request.method !== 'POST') {
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
@@ -130,10 +731,7 @@ async function handleBotProxy(request, method, search, corsHeaders) {
   const contentType = request.headers.get('Content-Type');
   if (contentType) upstreamHeaders.set('Content-Type', contentType);
 
-  const init = {
-    method: request.method,
-    headers: upstreamHeaders,
-  };
+  const init = { method: request.method, headers: upstreamHeaders };
   if (request.method === 'POST' && request.body) {
     init.body = request.body;
     init.duplex = 'half';
@@ -207,6 +805,10 @@ async function handleFileProxy(request, rawFilePath, corsHeaders) {
   });
 }
 
+/* ------------------------------------------------------------------------- */
+/* Entry point                                                               */
+/* ------------------------------------------------------------------------- */
+
 export default {
   async fetch(request, env) {
     const cors = resolveCors(request, env);
@@ -223,10 +825,37 @@ export default {
 
     if ((path === '/' || path === '/ping') && request.method === 'GET') {
       return jsonResponse(
-        { ok: true, service: 'telegram-cloud-worker', version: VERSION },
+        {
+          ok: true,
+          service: 'telegram-cloud-worker',
+          version: VERSION,
+          sharing: Boolean(env?.SHARES_KV && env?.SHARE_SECRET),
+        },
         200,
         cors.headers
       );
+    }
+
+    if (path === '/share/create') {
+      return handleShareCreate(request, env, cors.headers);
+    }
+    if (path === '/shares/mine') {
+      return handleSharesMine(request, env, cors.headers);
+    }
+    if (path === '/shares/inbox') {
+      return handleSharesInbox(request, env, cors.headers);
+    }
+    if (path.startsWith('/share/')) {
+      const rest = path.slice('/share/'.length).split('/');
+      const shareId = rest[0];
+      if (rest.length === 1) {
+        if (request.method === 'DELETE') return handleShareDelete(request, shareId, env, cors.headers);
+        return handleShareGet(request, shareId, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'file') {
+        return handleShareFile(request, shareId, url, env, cors.headers);
+      }
+      return jsonResponse({ ok: false, error: 'Not found' }, 404, cors.headers);
     }
 
     if (path.startsWith('/bot/')) {

@@ -1,7 +1,15 @@
-/* Telegram Cloud — Drive-style PWA powered by a stateless Cloudflare Worker proxy */
+/* Telegram Cloud — Drive-style PWA powered by a Cloudflare Worker proxy & encrypted sharing */
 const $ = (id) => document.getElementById(id);
 const els = {
-  setupView: $('setup-view'), step1: $('setup-step-1'), step2: $('setup-step-2'),
+  shareView: $('share-view'), btnShareHome: $('btn-share-home'),
+  shareViewLoading: $('share-view-loading'), shareViewCard: $('share-view-card'),
+  shareFileIcon: $('share-file-icon'), shareFileName: $('share-file-name'),
+  shareFileMeta: $('share-file-meta'), shareFileBadges: $('share-file-badges'),
+  btnSharePreview: $('btn-share-preview'), btnShareDownload: $('btn-share-download'), btnShareSave: $('btn-share-save'),
+  shareViewError: $('share-view-error'), shareErrorMsg: $('share-error-msg'),
+  btnShareSignin: $('btn-share-signin'), btnShareSwitch: $('btn-share-switch'),
+  setupView: $('setup-view'), setupShareBanner: $('setup-share-banner'),
+  step1: $('setup-step-1'), step2: $('setup-step-2'),
   tokenInput: $('token-input'), btnToggleToken: $('btn-toggle-token'), btnValidate: $('btn-validate'),
   setupError: $('setup-error'), chatsSelect: $('chats-select'), btnSetup: $('btn-setup'),
   btnRefreshChats: $('btn-refresh-chats'), btnCancelSetup: $('btn-cancel-setup'),
@@ -9,14 +17,17 @@ const els = {
   botTelegramLink: $('bot-telegram-link'), noChatsHelp: $('no-chats-help'),
   appView: $('app-view'), sidebar: $('sidebar'), sidebarScrim: $('sidebar-scrim'),
   btnOpenSidebar: $('btn-open-sidebar'), btnSidebarClose: $('btn-sidebar-close'),
-  btnNew: $('btn-new'), navDrive: $('nav-drive'), navRecent: $('nav-recent'),
+  btnNew: $('btn-new'), navDrive: $('nav-drive'), navShared: $('nav-shared'), sharedBadge: $('shared-badge'),
+  navRecent: $('nav-recent'),
   folderTree: $('folder-tree'), storageSummary: $('storage-summary'), sidebarChat: $('sidebar-chat'),
   btnLogout: $('btn-logout'), btnAccount: $('btn-account'),
   searchInput: $('search-input'), btnClearSearch: $('btn-clear-search'),
   btnTheme: $('btn-theme'), themeMoon: $('theme-moon'), themeSun: $('theme-sun'),
   breadcrumb: $('breadcrumb'), btnBack: $('btn-back'), btnRefresh: $('btn-refresh'),
-  viewGridBtn: $('view-grid-btn'), viewListBtn: $('view-list-btn'),
+  layoutToggle: $('layout-toggle'), viewGridBtn: $('view-grid-btn'), viewListBtn: $('view-list-btn'),
   loading: $('loading'), content: $('content'),
+  sharedSection: $('shared-section'), tabSharedInbox: $('tab-shared-inbox'), tabSharedMine: $('tab-shared-mine'),
+  btnCopyHandle: $('btn-copy-handle'), sharedList: $('shared-list'),
   foldersSection: $('folders-section'), foldersContainer: $('folders-container'),
   filesSection: $('files-section'), filesHeading: $('files-heading'), filesContainer: $('files-container'),
   emptyState: $('empty-state'), emptyTitle: $('empty-title'), emptyMsg: $('empty-msg'), btnEmptyUpload: $('btn-empty-upload'),
@@ -29,10 +40,18 @@ const els = {
   moveModal: $('move-modal'), moveForm: $('move-form'), moveDesc: $('move-desc'), moveOptions: $('move-options'),
   btnMoveCancel: $('btn-move-cancel'), btnMoveConfirm: $('btn-move-confirm'),
   deleteModal: $('delete-modal'), deleteDesc: $('delete-desc'), btnDeleteCancel: $('btn-delete-cancel'), btnDeleteConfirm: $('btn-delete-confirm'),
-  previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewImg: $('preview-img'),
-  previewVideo: $('preview-video'), previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
+  shareModal: $('share-modal'), shareForm: $('share-form'), shareModalFile: $('share-modal-file'),
+  btnShareClose: $('btn-share-close'), shareUsersWrap: $('share-users-wrap'), shareUsersInput: $('share-users-input'),
+  shareExpiry: $('share-expiry'), shareModalError: $('share-modal-error'),
+  shareResult: $('share-result'), shareResultUrl: $('share-result-url'), btnShareCopy: $('btn-share-copy'),
+  btnShareCancel: $('btn-share-cancel'), btnShareCreate: $('btn-share-create'),
+  shareExistingWrap: $('share-existing-wrap'), shareExistingList: $('share-existing-list'),
+  previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewToolbar: $('preview-toolbar'),
+  previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
+  previewLoading: $('preview-loading'), previewLoadingText: $('preview-loading-text'), previewBody: $('preview-body'),
   installBar: $('install-bar'), btnInstall: $('btn-install'), btnInstallClose: $('btn-install-close'),
-  mNavDrive: $('m-nav-drive'), mNavRecent: $('m-nav-recent'), mNavNew: $('m-nav-new'), mNavMenu: $('m-nav-menu'),
+  mNavDrive: $('m-nav-drive'), mNavShared: $('m-nav-shared'), mNavRecent: $('m-nav-recent'),
+  mNavNew: $('m-nav-new'), mNavMenu: $('m-nav-menu'),
 };
 
 const SESSION_KEY = 'telegram-cloud-session-v1';
@@ -74,8 +93,13 @@ const state = {
   files: [],
   folderRecords: [], // [{ path, created_at }]
   explicitFolders: [],
+  sharedInbox: [],
+  sharedMine: [],
+  sharedSubTab: 'inbox',
+  pendingShareId: null,
+  activeShare: null,
   currentPath: '',
-  mode: 'drive',
+  mode: 'drive', // 'drive' | 'shared' | 'recent'
   query: '',
   view: 'grid',
   appActive: false,
@@ -87,6 +111,7 @@ let promptAction = null;
 let moveAction = null;
 let moveTarget = null;
 let deleteAction = null;
+let shareModalFileObj = null;
 let deferredInstallPrompt = null;
 
 /* ---------------- General helpers ---------------- */
@@ -95,13 +120,45 @@ const parentPath = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.
 const baseName = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1); };
 const joinPath = (a, b) => (a ? `${a}/${b}` : b);
 const isUnder = (p, base) => !base || p === base || p.startsWith(base + '/');
-const extOf = (name) => (name.toLowerCase().split('.').pop() || '');
+const extOf = (name) => {
+  const s = String(name || '').toLowerCase();
+  const dot = s.lastIndexOf('.');
+  return dot > 0 ? s.slice(dot + 1) : '';
+};
 const nowIso = () => new Date().toISOString();
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function shareUrlFor(shareId) {
+  const u = new URL(location.href);
+  u.search = `?share=${encodeURIComponent(shareId)}`;
+  u.hash = '';
+  return u.toString();
+}
+
+function clearShareQueryParam() {
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has('share')) {
+      u.searchParams.delete('share');
+      history.replaceState(null, '', u.toString());
+    }
+  } catch (e) {}
+}
 
 function makeId() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
   return `f-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function copyText(text, successMsg = 'Copied to clipboard') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(successMsg);
+    return true;
+  } catch (e) {
+    toast('Could not copy automatically — select and copy manually.');
+    return false;
+  }
 }
 
 async function computeTokenHash(token) {
@@ -110,7 +167,6 @@ async function computeTokenHash(token) {
     const digest = await crypto.subtle.digest('SHA-256', data);
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
-  // Fallback for non-secure HTTP contexts (e.g. LAN IP testing without HTTPS).
   let h1 = 0xdeadbeef; let h2 = 0x41c6ce57;
   for (let i = 0; i < token.length; i++) {
     const ch = token.charCodeAt(i);
@@ -172,11 +228,18 @@ function formatDate(iso) {
   return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}), hour: 'numeric', minute: '2-digit' });
 }
 
+function formatExpiry(iso) {
+  if (!iso) return 'Never expires';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `Expires ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+
 const folderSVG = (cls = 'size-9') => `<svg class="${cls} shrink-0" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h4l2 2.2H19A1.5 1.5 0 0 1 20.5 7.7v9.8a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 17.5v-12Z" fill="#f9ab00"/><path d="M3 9.2h18v8.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V9.2Z" fill="#fbbc04"/></svg>`;
 const EXT = {
   image: ['jpg','jpeg','png','gif','webp','bmp','svg','avif','ico'],
-  media: ['mp4','mov','mkv','webm','avi','mp3','wav','ogg','flac','m4a'],
-  doc: ['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','md','csv','rtf','odt','ods','odp','epub'],
+  media: ['mp4','mov','mkv','webm','avi','mp3','wav','ogg','flac','m4a','aac','opus'],
+  doc: ['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','md','csv','tsv','rtf','odt','ods','odp','epub','json','html','xml','yml','yaml'],
 };
 function categoryFor(file) {
   const mime = (file.mime_type || '').toLowerCase(); const ext = extOf(file.file_name || '');
@@ -191,13 +254,15 @@ function fileSVG(file, cls = 'size-9') {
   if (ext === 'pdf') { color = '#d93025'; label = 'PDF'; }
   else if (cat === 'image') color = '#4285f4';
   else if (cat === 'media') color = '#9334e6';
-  else if (['xls','xlsx','csv','ods'].includes(ext)) { color = '#188038'; label = 'XLS'; }
-  else if (['doc','docx','txt','md','rtf','odt'].includes(ext)) { color = '#1a73e8'; label = cat === 'doc' && ext.length > 2 ? ext.toUpperCase().slice(0,3) : 'DOC'; }
+  else if (['xls','xlsx','csv','tsv','ods'].includes(ext)) { color = '#188038'; label = ext === 'csv' ? 'CSV' : 'XLS'; }
+  else if (['doc','docx','txt','md','rtf','odt'].includes(ext)) { color = '#1a73e8'; label = ext.length > 1 ? ext.toUpperCase().slice(0,4) : 'DOC'; }
   else if (['zip','rar','7z','tar','gz'].includes(ext)) { color = '#e37400'; label = 'ZIP'; }
   else if (['ppt','pptx','odp'].includes(ext)) { color = '#d45e00'; label = 'PPT'; }
-  return `<svg class="${cls} shrink-0" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2.5h8L19 7.5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1Z" fill="${color}"/><path d="M14 2.5v5h5L14 2.5Z" fill="#ffffff" opacity=".55"/><text x="12" y="15.5" text-anchor="middle" font-size="4.6" font-weight="700" fill="#fff" font-family="Arial,sans-serif">${esc(label)}</text></svg>`;
+  else if (['js','ts','py','html','css','json','sh','go','rs','java','c','cpp'].includes(ext)) { color = '#0f766e'; }
+  return `<svg class="${cls} shrink-0" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2.5h8L19 7.5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1Z" fill="${color}"/><path d="M14 2.5v5h5L14 2.5Z" fill="#ffffff" opacity=".55"/><text x="12" y="15.5" text-anchor="middle" font-size="4.4" font-weight="700" fill="#fff" font-family="Arial,sans-serif">${esc(label)}</text></svg>`;
 }
 function isPreviewable(file) {
+  if (window.TGViewer?.isPreviewable) return window.TGViewer.isPreviewable(file);
   const mime = file.mime_type || '';
   return mime.startsWith('image/') || mime.startsWith('video/') || ['mp4','webm','mov'].includes(extOf(file.file_name || ''));
 }
@@ -205,6 +270,8 @@ const ICONS = {
   upload: '<path d="M12 16V4m0 0 4 4m-4-4L8 8"/><path d="M4 20h16"/>',
   folder: '<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/>',
   download: '<path d="M12 4v11m0 0 4-4m-4 4-4-4"/><path d="M4 20h16"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   pencil: '<path d="m4 20 1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1Z"/><path d="m13.5 7.5 3 3"/>',
   move: '<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/><path d="M12 11v5m0 0 2-2m-2 2-2-2"/>',
   trash: '<path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-1 13H7L6 7M10 11v6M14 11v6"/>',
@@ -212,6 +279,7 @@ const ICONS = {
   logout: '<path d="M15 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3M10 8l-4 4 4 4M6 12h11"/>',
   info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.5h.01"/>',
   refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
 };
 const icon = (name, cls = 'size-5') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -354,7 +422,7 @@ function ensureFolderLocal(path) {
   }
 }
 
-/* ---------------- Telegram API over Cloudflare Worker ---------------- */
+/* ---------------- Telegram & Share API over Cloudflare Worker ---------------- */
 function friendlyTelegramError(status, description, token) {
   const desc = String(description || '').toLowerCase();
   if (status === 401 || status === 404 || desc.includes('unauthorized') || desc.includes('not found')) {
@@ -368,6 +436,26 @@ function friendlyTelegramError(status, description, token) {
     return `Telegram error: ${safe}`;
   }
   return 'Could not reach Telegram via the Worker. Check your connection and workerUrl in public/config.js.';
+}
+
+async function workerJson(path, { method = 'GET', jsonBody = null, includeToken = true } = {}) {
+  if (!WORKER_URL) return { ok: false, error: WORKER_CONFIG_HINT };
+  const headers = {};
+  if (includeToken && state.token) headers['X-Bot-Token'] = state.token;
+  const init = { method, headers };
+  if (jsonBody !== null) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(jsonBody);
+  }
+  let res;
+  try {
+    res = await fetch(`${WORKER_URL}${path}`, init);
+  } catch (e) {
+    return { ok: false, status: 0, error: 'Could not reach the Worker. Check your connection and try again.' };
+  }
+  let payload = {};
+  try { payload = await res.json(); } catch (e) {}
+  return { ...payload, ok: Boolean(res.ok && payload.ok), status: res.status };
 }
 
 async function tgCall(method, { params = null, jsonBody = null, tokenOverride = null, maxAttempts = 4 } = {}) {
@@ -404,7 +492,6 @@ async function tgCall(method, { params = null, jsonBody = null, tokenOverride = 
 
     let payload = {};
     try { payload = await res.json(); } catch (e) {}
-
     if (res.ok && payload && payload.ok) return payload;
 
     if (res.status === 429 && attempt < maxAttempts - 1) {
@@ -416,7 +503,6 @@ async function tgCall(method, { params = null, jsonBody = null, tokenOverride = 
       await sleepMs(1000 * Math.pow(2, attempt));
       continue;
     }
-
     return {
       ok: false,
       status: res.status,
@@ -456,9 +542,7 @@ async function tgUploadDocument({ chatId, blob, fileName, caption, onProgress = 
     fd.append('document', blob, fileName);
 
     const { status, payload } = await xhrSendDocument(fd, token, onProgress);
-    if (status >= 200 && status < 300 && payload && payload.ok) {
-      return payload;
-    }
+    if (status >= 200 && status < 300 && payload && payload.ok) return payload;
     if (status === 429 && attempt < maxAttempts - 1) {
       const retryAfter = Number(payload?.parameters?.retry_after) || 1;
       await sleepMs(Math.min(Math.max(retryAfter, 1), 30) * 1000);
@@ -477,32 +561,18 @@ async function tgUploadDocument({ chatId, blob, fileName, caption, onProgress = 
   return { ok: false, error: friendlyTelegramError(429, null, token) };
 }
 
-async function tgDownloadBytes(tgFileId, { maxAttempts = 4 } = {}) {
-  const info = await tgCall('getFile', { params: { file_id: tgFileId } });
-  if (!info.ok) {
-    return { ok: false, error: info.error || 'Could not resolve file on Telegram.' };
-  }
-  const filePath = info.result?.file_path;
-  if (!filePath) return { ok: false, error: 'Telegram did not return a file path.' };
-
-  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
-  const url = `${WORKER_URL}/file/${encodedPath}`;
-
+async function fetchBinaryWithRetry(url, headers = {}, maxAttempts = 4) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let res;
     try {
-      res = await fetch(url, {
-        method: 'GET',
-        headers: { 'X-Bot-Token': state.token },
-      });
+      res = await fetch(url, { method: 'GET', headers });
     } catch (e) {
       if (attempt < maxAttempts - 1) {
         await sleepMs(1000 * Math.pow(2, attempt));
         continue;
       }
-      return { ok: false, error: 'Network problem while downloading from Telegram.' };
+      return { ok: false, error: 'Network problem while downloading.' };
     }
-
     if (res.ok) {
       try {
         return { ok: true, buffer: await res.arrayBuffer() };
@@ -514,16 +584,24 @@ async function tgDownloadBytes(tgFileId, { maxAttempts = 4 } = {}) {
         return { ok: false, error: 'Download stream interrupted. Please try again.' };
       }
     }
-
     if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts - 1) {
       await sleepMs(1000 * Math.pow(2, attempt));
       continue;
     }
-    let errMsg = 'Could not download file from Telegram.';
+    let errMsg = 'Could not download file.';
     try { const j = await res.json(); if (j?.error) errMsg = j.error; } catch (e) {}
-    return { ok: false, error: errMsg };
+    return { ok: false, status: res.status, error: errMsg };
   }
-  return { ok: false, error: 'Could not download file from Telegram.' };
+  return { ok: false, error: 'Could not download file.' };
+}
+
+async function tgDownloadBytes(tgFileId) {
+  const info = await tgCall('getFile', { params: { file_id: tgFileId } });
+  if (!info.ok) return { ok: false, error: info.error || 'Could not resolve file on Telegram.' };
+  const filePath = info.result?.file_path;
+  if (!filePath) return { ok: false, error: 'Telegram did not return a file path.' };
+  const encodedPath = String(filePath).split('/').map(encodeURIComponent).join('/');
+  return fetchBinaryWithRetry(`${WORKER_URL}/file/${encodedPath}`, { 'X-Bot-Token': state.token });
 }
 
 /* ---------------- Pinned Telegram Index (metadata sync & restore) ---------------- */
@@ -581,7 +659,6 @@ function normalizeIndexPayload(payload, fallbackChatId) {
     });
   }
   folders.sort((a, b) => a.path.localeCompare(b.path));
-
   return { files, folders };
 }
 
@@ -633,19 +710,12 @@ async function syncIndexNow() {
 
   const messageId = sent.result?.message_id;
   const fileId = sent.result?.document?.file_id;
-  if (!messageId || !fileId) {
-    return { ok: false, error: 'Telegram returned an incomplete index message.' };
-  }
+  if (!messageId || !fileId) return { ok: false, error: 'Telegram returned an incomplete index message.' };
 
   const pin = await tgCall('pinChatMessage', {
-    jsonBody: {
-      chat_id: targetChat,
-      message_id: messageId,
-      disable_notification: true,
-    },
+    jsonBody: { chat_id: targetChat, message_id: messageId, disable_notification: true },
   });
   if (!pin.ok) {
-    // Remove unpinned copy so the chat isn't cluttered.
     tgCall('deleteMessage', { jsonBody: { chat_id: targetChat, message_id: messageId }, maxAttempts: 1 }).catch(() => {});
     return { ok: false, error: pin.error || 'Could not pin the index message in this chat.' };
   }
@@ -662,25 +732,16 @@ async function syncIndexNow() {
       maxAttempts: 1,
     }).catch(() => {});
   }
-
   return { ok: true, message_id: messageId, file_id: fileId, updated_at: payload.updated_at };
 }
 
 function syncIndex() {
-  if (syncInFlight) {
-    syncPending = true;
-    return syncInFlight;
-  }
+  if (syncInFlight) { syncPending = true; return syncInFlight; }
   syncInFlight = (async () => {
     let lastRes = { ok: true };
-    do {
-      syncPending = false;
-      lastRes = await syncIndexNow();
-    } while (syncPending);
+    do { syncPending = false; lastRes = await syncIndexNow(); } while (syncPending);
     return lastRes;
-  })().finally(() => {
-    syncInFlight = null;
-  });
+  })().finally(() => { syncInFlight = null; });
   return syncInFlight;
 }
 
@@ -688,9 +749,7 @@ async function syncIndexBestEffort() {
   await writeDriveCache();
   try {
     const res = await syncIndex();
-    if (!res.ok) {
-      toast(`Saved locally, but Telegram index pin failed: ${res.error}`, 6000);
-    }
+    if (!res.ok) toast(`Saved locally, but Telegram index pin failed: ${res.error}`, 6000);
     return res;
   } catch (e) {
     return { ok: false, error: 'Index sync failed.' };
@@ -701,13 +760,8 @@ function extractPinnedIndexDoc(chatInfo) {
   const pinned = chatInfo?.pinned_message || null;
   const doc = pinned?.document || null;
   const caption = pinned?.caption || '';
-  if (!doc?.file_id || (doc.file_name !== INDEX_FILE_NAME && caption !== INDEX_CAPTION_MARKER)) {
-    return null;
-  }
-  return {
-    messageId: pinned.message_id ? String(pinned.message_id) : null,
-    fileId: String(doc.file_id),
-  };
+  if (!doc?.file_id || (doc.file_name !== INDEX_FILE_NAME && caption !== INDEX_CAPTION_MARKER)) return null;
+  return { messageId: pinned.message_id ? String(pinned.message_id) : null, fileId: String(doc.file_id) };
 }
 
 async function fetchPinnedIndex(chatId) {
@@ -717,41 +771,23 @@ async function fetchPinnedIndex(chatId) {
   const pinned = extractPinnedIndexDoc(chatInfo);
   if (!pinned) {
     return {
-      ok: false,
-      not_found: true,
-      chatInfo,
+      ok: false, not_found: true, chatInfo,
       error: 'No Telegram Cloud index is pinned in this chat yet. Upload a file first, or make sure the bot can pin messages in this chat.',
     };
   }
-
   const dl = await tgDownloadBytes(pinned.fileId);
   if (!dl.ok) return { ok: false, error: dl.error || 'Could not download the pinned index from Telegram.' };
-
   let payload;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(dl.buffer));
-  } catch (e) {
-    return { ok: false, error: 'The pinned index on Telegram is not valid JSON.' };
-  }
+  try { payload = JSON.parse(new TextDecoder().decode(dl.buffer)); }
+  catch (e) { return { ok: false, error: 'The pinned index on Telegram is not valid JSON.' }; }
   if (!payload || typeof payload !== 'object' || payload.format !== INDEX_FORMAT) {
     return { ok: false, error: 'The pinned message is not a Telegram Cloud index.' };
   }
   const version = parseInt(payload.version, 10) || 0;
-  if (version < 1 || version > INDEX_VERSION) {
-    return { ok: false, error: 'The pinned index has an unsupported version.' };
-  }
+  if (version < 1 || version > INDEX_VERSION) return { ok: false, error: 'The pinned index has an unsupported version.' };
   const idxChat = String(payload.storage_chat_id || '').trim();
-  if (idxChat && idxChat !== String(chatId)) {
-    return { ok: false, error: 'The pinned index belongs to a different chat.' };
-  }
-
-  return {
-    ok: true,
-    index: payload,
-    chatInfo,
-    pinnedMessageId: pinned.messageId,
-    tgFileId: pinned.fileId,
-  };
+  if (idxChat && idxChat !== String(chatId)) return { ok: false, error: 'The pinned index belongs to a different chat.' };
+  return { ok: true, index: payload, chatInfo, pinnedMessageId: pinned.messageId, tgFileId: pinned.fileId };
 }
 
 async function restoreFromTelegram(chatId) {
@@ -771,12 +807,175 @@ async function restoreFromTelegram(chatId) {
 
   saveSession();
   await writeDriveCache();
-
   return {
     ok: true,
     restored: { files: files.length, folders: folders.length, updated_at: state.indexUpdatedAt },
     chat_title: state.storageChatTitle,
   };
+}
+
+/* ---------------- Sharing API helpers ---------------- */
+async function fetchSharedLists() {
+  if (!state.token || !WORKER_URL) return;
+  const [inboxRes, mineRes] = await Promise.all([
+    workerJson('/shares/inbox'),
+    workerJson('/shares/mine'),
+  ]);
+  if (inboxRes.ok && Array.isArray(inboxRes.shares)) state.sharedInbox = inboxRes.shares;
+  if (mineRes.ok && Array.isArray(mineRes.shares)) state.sharedMine = mineRes.shares;
+  updateSharedBadge();
+}
+
+function updateSharedBadge() {
+  const n = state.sharedInbox.length;
+  els.sharedBadge.textContent = n > 99 ? '99+' : String(n);
+  els.sharedBadge.hidden = n === 0;
+}
+
+async function fetchSharedFileBlob(share, { onProgress = null } = {}) {
+  const meta = share.meta || {};
+  const chunkCount = Number(meta.chunk_count) || 0;
+  const headers = state.token ? { 'X-Bot-Token': state.token } : {};
+  const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
+
+  if (chunkCount > 0) {
+    const parts = [];
+    for (let i = 0; i < chunkCount; i++) {
+      if (onProgress) onProgress(i, chunkCount);
+      const res = await fetchBinaryWithRetry(`${baseUrl}?part=${i}`, headers);
+      if (!res.ok) throw new Error(res.error || 'Could not download shared file.');
+      parts.push(res.buffer);
+    }
+    if (onProgress) onProgress(chunkCount, chunkCount);
+    return new Blob(parts, { type: meta.mime_type || 'application/octet-stream' });
+  }
+
+  const res = await fetchBinaryWithRetry(baseUrl, headers);
+  if (!res.ok) throw new Error(res.error || 'Could not download shared file.');
+  return new Blob([res.buffer], { type: meta.mime_type || 'application/octet-stream' });
+}
+
+async function downloadSharedFile(share) {
+  const meta = share.meta || {};
+  const chunkCount = Number(meta.chunk_count) || 0;
+  try {
+    if (chunkCount > 1) toast(`Downloading ${meta.file_name} (1/${chunkCount})…`, 60000);
+    const blob = await fetchSharedFileBlob(share, {
+      onProgress: chunkCount > 1
+        ? (done, total) => toast(done < total ? `Downloading ${meta.file_name} (${done + 1}/${total})…` : `Downloaded ${meta.file_name}`, done < total ? 60000 : 2500)
+        : null,
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = meta.file_name || 'shared-file'; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (e) {
+    toast(e.message || 'Could not download shared file.', 6000);
+  }
+}
+
+async function saveSharedToMyDrive(share, triggerBtn = null) {
+  if (!state.token || !state.storageChatId) {
+    toast('Sign in and select a storage chat first to save to My Drive.');
+    return false;
+  }
+  const meta = share.meta || {};
+  const fileName = cleanFileName(meta.file_name) || 'shared-file';
+  const mimeType = meta.mime_type || 'application/octet-stream';
+  const chunkCount = Number(meta.chunk_count) || 0;
+
+  setBusy(triggerBtn, true, 'Saving…');
+  try {
+    toast(`Copying “${fileName}” to your Drive…`, 60000);
+    const headers = state.token ? { 'X-Bot-Token': state.token } : {};
+    const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
+
+    // Stream chunk-by-chunk (or single file) from shared source directly into recipient's Telegram chat.
+    if (chunkCount > 0) {
+      const manifest = [];
+      let totalBytes = 0;
+      for (let i = 0; i < chunkCount; i++) {
+        toast(`Copying “${fileName}” (${i + 1}/${chunkCount})…`, 60000);
+        const dl = await fetchBinaryWithRetry(`${baseUrl}?part=${i}`, headers);
+        if (!dl.ok) throw new Error(dl.error || 'Could not download shared chunk.');
+        const chunkBlob = new Blob([dl.buffer], { type: mimeType });
+        const caption = chunkCount > 1 ? `${fileName} part ${i + 1}/${chunkCount}` : fileName;
+        const up = await tgUploadDocument({
+          chatId: state.storageChatId,
+          blob: chunkBlob,
+          fileName,
+          caption,
+        });
+        if (!up.ok || !up.result?.document?.file_id) {
+          for (const sent of manifest) {
+            if (sent.telegram_message_id) {
+              tgCall('deleteMessage', { jsonBody: { chat_id: state.storageChatId, message_id: sent.telegram_message_id }, maxAttempts: 1 }).catch(() => {});
+            }
+          }
+          throw new Error(up.error || 'Could not upload chunk to your Telegram chat.');
+        }
+        const doc = up.result.document;
+        const size = Number(doc.file_size || dl.buffer.byteLength);
+        totalBytes += size;
+        manifest.push({
+          chunk_index: i,
+          telegram_file_id: String(doc.file_id),
+          telegram_message_id: Number(up.result.message_id) || 0,
+          chunk_size: size,
+        });
+      }
+      state.files.unshift({
+        id: makeId(),
+        file_name: fileName,
+        folder_path: '',
+        file_id: '',
+        file_size: Number(meta.file_size) || totalBytes,
+        mime_type: mimeType,
+        message_id: 0,
+        chat_id: String(state.storageChatId),
+        uploaded_at: nowIso(),
+        chunk_count: manifest.length,
+        chunk_manifest: manifest,
+      });
+    } else {
+      const dl = await fetchBinaryWithRetry(baseUrl, headers);
+      if (!dl.ok) throw new Error(dl.error || 'Could not download shared file.');
+      const blob = new Blob([dl.buffer], { type: mimeType });
+      const up = await tgUploadDocument({
+        chatId: state.storageChatId,
+        blob,
+        fileName,
+        caption: fileName,
+      });
+      if (!up.ok || !up.result?.document?.file_id) {
+        throw new Error(up.error || 'Could not upload file to your Telegram chat.');
+      }
+      const doc = up.result.document;
+      state.files.unshift({
+        id: makeId(),
+        file_name: fileName,
+        folder_path: '',
+        file_id: String(doc.file_id),
+        file_size: Number(doc.file_size || meta.file_size || dl.buffer.byteLength),
+        mime_type: mimeType,
+        message_id: Number(up.result.message_id) || 0,
+        chat_id: String(state.storageChatId),
+        uploaded_at: nowIso(),
+        chunk_count: 0,
+        chunk_manifest: null,
+      });
+    }
+
+    await syncIndexBestEffort();
+    renderAll();
+    toast(`Saved “${fileName}” to My Drive`);
+    return true;
+  } catch (e) {
+    toast(e.message || 'Could not save to My Drive.', 6000);
+    return false;
+  } finally {
+    setBusy(triggerBtn, false);
+  }
 }
 
 /* ---------------- High-level Drive operations ---------------- */
@@ -809,8 +1008,7 @@ async function backendChats() {
     if (seen.has(cid)) continue;
     seen.add(cid);
     chats.push({
-      id: cid,
-      type: chat.type,
+      id: cid, type: chat.type,
       title: chat.title || chat.first_name || 'Unknown',
       username: chat.username || null,
     });
@@ -841,55 +1039,44 @@ async function backendSelectChat(chatId, chatTitle) {
 
   const res = await restoreFromTelegram(cid);
   if (res.ok) {
-    return {
-      ok: true,
-      chat_title: res.chat_title || state.storageChatTitle,
-      restored: res.restored,
-      restore_error: null,
-    };
+    return { ok: true, chat_title: res.chat_title || state.storageChatTitle, restored: res.restored, restore_error: null };
   }
   if (res.not_found) {
-    // First time this chat is used: publish initial index (best-effort).
     await writeDriveCache();
     syncIndex().catch(() => {});
-    return {
-      ok: true,
-      chat_title: state.storageChatTitle,
-      restored: null,
-      restore_error: null,
-    };
+    return { ok: true, chat_title: state.storageChatTitle, restored: null, restore_error: null };
   }
   await writeDriveCache();
-  return {
-    ok: true,
-    chat_title: state.storageChatTitle,
-    restored: null,
-    restore_error: res.error || null,
-  };
+  return { ok: true, chat_title: state.storageChatTitle, restored: null, restore_error: res.error || null };
 }
 
 async function loadData({ forceRemote = false } = {}) {
-  els.loading.hidden = false; els.content.hidden = true;
+  els.loading.hidden = false;
+  els.content.hidden = true;
+  els.sharedSection.hidden = true;
   try {
+    const tasks = [fetchSharedLists()];
     if (state.storageChatId) {
-      const chat = await tgCall('getChat', { params: { chat_id: String(state.storageChatId) } });
-      if (chat.ok) {
-        const pinned = extractPinnedIndexDoc(chat.result || {});
-        if (pinned && (forceRemote || pinned.messageId !== state.indexMessageId)) {
-          const res = await restoreFromTelegram(state.storageChatId);
-          if (!res.ok) toast(res.error || 'Could not refresh from Telegram.');
-        } else if (!pinned && (state.files.length || state.folderRecords.length)) {
-          // Local metadata exists but no index is pinned yet.
-          syncIndex().catch(() => {});
+      tasks.push((async () => {
+        const chat = await tgCall('getChat', { params: { chat_id: String(state.storageChatId) } });
+        if (chat.ok) {
+          const pinned = extractPinnedIndexDoc(chat.result || {});
+          if (pinned && (forceRemote || pinned.messageId !== state.indexMessageId)) {
+            const res = await restoreFromTelegram(state.storageChatId);
+            if (!res.ok) toast(res.error || 'Could not refresh from Telegram.');
+          } else if (!pinned && (state.files.length || state.folderRecords.length)) {
+            syncIndex().catch(() => {});
+          }
+        } else if (forceRemote) {
+          toast(chat.error || 'Could not reach Telegram.');
         }
-      } else if (forceRemote) {
-        toast(chat.error || 'Could not reach Telegram.');
-      }
+      })());
     }
+    await Promise.all(tasks);
   } catch (e) {
     toast(e.message || 'Could not load your files.');
   }
-  els.loading.hidden = true; els.content.hidden = false;
+  els.loading.hidden = true;
   renderAll();
 }
 
@@ -899,17 +1086,11 @@ async function deleteTelegramMessages(file) {
   if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
     for (const m of [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))) {
       if (m.telegram_message_id) {
-        await tgCall('deleteMessage', {
-          jsonBody: { chat_id: chatId, message_id: m.telegram_message_id },
-          maxAttempts: 2,
-        }).catch(() => {});
+        await tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: m.telegram_message_id }, maxAttempts: 2 }).catch(() => {});
       }
     }
   } else if (file.message_id) {
-    await tgCall('deleteMessage', {
-      jsonBody: { chat_id: chatId, message_id: file.message_id },
-      maxAttempts: 2,
-    }).catch(() => {});
+    await tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: file.message_id }, maxAttempts: 2 }).catch(() => {});
   }
 }
 
@@ -934,16 +1115,10 @@ async function backendRenameFolder(oldPath, newPath) {
 
   const rewrite = (p) => newP + p.slice(oldP.length);
   for (const f of state.files) {
-    if (f.folder_path && isUnder(f.folder_path, oldP)) {
-      f.folder_path = rewrite(f.folder_path);
-    }
+    if (f.folder_path && isUnder(f.folder_path, oldP)) f.folder_path = rewrite(f.folder_path);
   }
-  const updatedFolders = state.folderRecords.map((f) => (
-    isUnder(f.path, oldP) ? { ...f, path: rewrite(f.path) } : f
-  ));
-  if (!updatedFolders.some((f) => f.path === newP)) {
-    updatedFolders.push({ path: newP, created_at: nowIso() });
-  }
+  const updatedFolders = state.folderRecords.map((f) => (isUnder(f.path, oldP) ? { ...f, path: rewrite(f.path) } : f));
+  if (!updatedFolders.some((f) => f.path === newP)) updatedFolders.push({ path: newP, created_at: nowIso() });
   setFolderRecords(updatedFolders);
   await syncIndexBestEffort();
   return { ok: true, old_path: oldP, new_path: newP };
@@ -967,7 +1142,6 @@ async function backendRenameFile(id, newName) {
   if (!file) return { ok: false, error: 'File not found.' };
   file.file_name = cleaned;
 
-  // Best-effort caption sync (skip spamming Telegram on very large chunked files).
   const chatId = file.chat_id || state.storageChatId;
   if (chatId) {
     if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
@@ -993,7 +1167,6 @@ async function backendRenameFile(id, newName) {
       }).catch(() => {});
     }
   }
-
   await syncIndexBestEffort();
   return { ok: true, id, file_name: cleaned };
 }
@@ -1011,9 +1184,7 @@ async function backendDeleteFolder(path) {
   const p = cleanPath(path);
   if (!p) return { ok: false, error: 'Invalid folder path.' };
   const filesUnder = state.files.filter((f) => f.folder_path && isUnder(f.folder_path, p));
-  for (const f of filesUnder) {
-    await deleteTelegramMessages(f);
-  }
+  for (const f of filesUnder) await deleteTelegramMessages(f);
   const removedIds = new Set(filesUnder.map((f) => f.id));
   state.files = state.files.filter((f) => !removedIds.has(f.id));
   setFolderRecords(state.folderRecords.filter((f) => !isUnder(f.path, p)));
@@ -1047,7 +1218,7 @@ async function backendFileBlob(file, { onProgress = null } = {}) {
 async function downloadFile(file) {
   const isChunked = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length > 1;
   try {
-    if (isChunked) toast(`Downloading ${file.file_name} (0/${file.chunk_manifest.length})…`, 60000);
+    if (isChunked) toast(`Downloading ${file.file_name} (1/${file.chunk_manifest.length})…`, 60000);
     const blob = await backendFileBlob(file, {
       onProgress: isChunked
         ? (done, total) => toast(done < total ? `Downloading ${file.file_name} (${done + 1}/${total})…` : `Downloaded ${file.file_name}`, done < total ? 60000 : 2500)
@@ -1061,6 +1232,243 @@ async function downloadFile(file) {
     toast(e.message || 'Could not download the file.', 6000);
   }
 }
+
+/* ---------------- Share Link Landing View (?share=<id>) ---------------- */
+async function openShareLanding(shareId) {
+  state.pendingShareId = shareId;
+  state.activeShare = null;
+  els.setupView.hidden = true;
+  els.appView.hidden = true;
+  els.shareView.hidden = false;
+  els.shareViewLoading.hidden = false;
+  els.shareViewCard.hidden = true;
+  els.shareViewError.hidden = true;
+  els.btnShareHome.textContent = state.token && state.storageChatId ? 'My Drive' : 'Sign in';
+
+  const res = await workerJson(`/share/${encodeURIComponent(shareId)}`);
+  els.shareViewLoading.hidden = true;
+
+  if (!res.ok) {
+    els.shareViewError.hidden = false;
+    els.shareErrorMsg.textContent = res.error || 'This share link is unavailable.';
+    els.btnShareSignin.hidden = !res.auth_required;
+    els.btnShareSwitch.hidden = !(res.restricted && state.token);
+    return;
+  }
+
+  const share = res.share;
+  state.activeShare = share;
+  const meta = share.meta || {};
+  document.title = `${meta.file_name || 'Shared file'} — Telegram Cloud`;
+
+  els.shareFileIcon.innerHTML = fileSVG(meta, 'size-12');
+  els.shareFileName.textContent = meta.file_name || 'Shared file';
+  const bits = [formatSize(meta.file_size)];
+  if (share.owner_username) bits.push(`Shared by @${share.owner_username}`);
+  els.shareFileMeta.textContent = bits.join(' · ');
+
+  const badges = [];
+  badges.push(share.access === 'restricted'
+    ? '<span class="rounded-full bg-[#e8f0fe] px-2.5 py-1 font-medium text-[#0b57d0] dark:bg-[#004a77]/60 dark:text-[#a8c7fa]">Private share</span>'
+    : '<span class="rounded-full bg-[#e6f4ea] px-2.5 py-1 font-medium text-[#137333] dark:bg-[#1e3a29] dark:text-[#81c995]">Anyone with link</span>');
+  if (share.expires_at) {
+    badges.push(`<span class="rounded-full bg-black/5 px-2.5 py-1 text-[#5f6368] dark:bg-white/10 dark:text-[#9aa0a6]">${esc(formatExpiry(share.expires_at))}</span>`);
+  }
+  els.shareFileBadges.innerHTML = badges.join('');
+
+  const canPreview = isPreviewable(meta);
+  els.btnSharePreview.hidden = !canPreview;
+  if (state.token && state.storageChatId) {
+    els.btnShareSave.textContent = 'Save to My Drive';
+  } else {
+    els.btnShareSave.textContent = 'Sign in to Save to My Drive';
+  }
+  els.shareViewCard.hidden = false;
+}
+
+els.btnShareHome.addEventListener('click', () => {
+  state.pendingShareId = null;
+  state.activeShare = null;
+  clearShareQueryParam();
+  els.shareView.hidden = true;
+  if (state.token && state.storageChatId) {
+    enterApp();
+    loadData();
+  } else {
+    els.setupShareBanner.hidden = true;
+    els.setupView.hidden = false;
+    els.step1.hidden = false;
+    els.step2.hidden = true;
+    els.tokenInput.focus({ preventScroll: true });
+  }
+});
+
+function promptSignInForShare() {
+  els.shareView.hidden = true;
+  els.setupShareBanner.hidden = false;
+  els.setupView.hidden = false;
+  els.step1.hidden = false;
+  els.step2.hidden = true;
+  els.tokenInput.value = '';
+  els.tokenInput.focus({ preventScroll: true });
+}
+
+els.btnShareSignin.addEventListener('click', promptSignInForShare);
+els.btnShareSwitch.addEventListener('click', () => {
+  clearSession();
+  state.token = ''; state.tokenHash = ''; state.bot = null; state.storageChatId = null;
+  promptSignInForShare();
+});
+
+els.btnSharePreview.addEventListener('click', () => {
+  if (!state.activeShare) return;
+  const share = state.activeShare;
+  openPreview(share.meta, {
+    blobFetcher: (onProgress) => fetchSharedFileBlob(share, { onProgress }),
+    onDownload: () => downloadSharedFile(share),
+  });
+});
+
+els.btnShareDownload.addEventListener('click', () => {
+  if (state.activeShare) downloadSharedFile(state.activeShare);
+});
+
+els.btnShareSave.addEventListener('click', async () => {
+  if (!state.activeShare) return;
+  if (!state.token || !state.storageChatId) {
+    promptSignInForShare();
+    return;
+  }
+  await saveSharedToMyDrive(state.activeShare, els.btnShareSave);
+});
+
+/* ---------------- Share Modal (create & manage links) ---------------- */
+function updateShareAccessUI() {
+  const access = els.shareForm.querySelector('input[name="share-access"]:checked')?.value || 'anyone';
+  els.shareUsersWrap.hidden = access !== 'restricted';
+}
+els.shareForm.addEventListener('change', (e) => {
+  if (e.target.name === 'share-access') updateShareAccessUI();
+});
+
+function renderExistingSharesForFile(fileId) {
+  const existing = state.sharedMine.filter((s) => s.file_internal_id === fileId);
+  els.shareExistingWrap.hidden = existing.length === 0;
+  if (!existing.length) return;
+  els.shareExistingList.innerHTML = existing.map((s) => {
+    const label = s.access === 'restricted'
+      ? `Private: ${(s.allowed_users || []).map((u) => `@${u}`).join(', ')}`
+      : 'Anyone with link';
+    return `
+      <div class="flex items-center justify-between gap-2 rounded-xl bg-[#f0f4f9] px-3 py-2 text-xs dark:bg-white/5">
+        <div class="min-w-0 flex-1">
+          <p class="truncate font-medium">${esc(label)}</p>
+          <p class="text-[#5f6368] dark:text-[#9aa0a6]">${esc(formatExpiry(s.expires_at))}</p>
+        </div>
+        <button type="button" data-copy-share="${esc(s.id)}" class="viewer-chip shrink-0">Copy</button>
+        <button type="button" data-revoke-share="${esc(s.id)}" class="viewer-chip shrink-0 !text-[#b3261e] dark:!text-[#f2b8b5]">Revoke</button>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openShareModal(file) {
+  shareModalFileObj = file;
+  els.shareModalFile.textContent = `${file.file_name} · ${formatSize(file.file_size)}`;
+  els.shareModalError.hidden = true;
+  els.shareResult.hidden = true;
+  els.shareUsersInput.value = '';
+  els.shareExpiry.value = '168';
+  const anyoneRadio = els.shareForm.querySelector('input[name="share-access"][value="anyone"]');
+  if (anyoneRadio) anyoneRadio.checked = true;
+  updateShareAccessUI();
+  renderExistingSharesForFile(file.id);
+  showModal(els.shareModal);
+  await fetchSharedLists();
+  if (shareModalFileObj === file) renderExistingSharesForFile(file.id);
+}
+
+function closeShareModal() {
+  hideModal(els.shareModal);
+  shareModalFileObj = null;
+}
+
+els.btnShareClose.addEventListener('click', closeShareModal);
+els.btnShareCancel.addEventListener('click', closeShareModal);
+els.shareModal.addEventListener('click', (e) => { if (e.target === els.shareModal) closeShareModal(); });
+els.btnShareCopy.addEventListener('click', () => copyText(els.shareResultUrl.value, 'Share link copied'));
+
+els.shareExistingList.addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('[data-copy-share]');
+  if (copyBtn) {
+    copyText(shareUrlFor(copyBtn.dataset.copyShare), 'Share link copied');
+    return;
+  }
+  const revBtn = e.target.closest('[data-revoke-share]');
+  if (revBtn) {
+    const id = revBtn.dataset.revokeShare;
+    revBtn.disabled = true;
+    const res = await workerJson(`/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      state.sharedMine = state.sharedMine.filter((s) => s.id !== id);
+      if (shareModalFileObj) renderExistingSharesForFile(shareModalFileObj.id);
+      if (state.mode === 'shared') renderSharedView();
+      toast('Share link revoked');
+    } else {
+      revBtn.disabled = false;
+      toast(res.error || 'Could not revoke link.');
+    }
+  }
+});
+
+els.shareForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!shareModalFileObj) return;
+  const file = shareModalFileObj;
+  const access = els.shareForm.querySelector('input[name="share-access"]:checked')?.value || 'anyone';
+  const allowedUsers = els.shareUsersInput.value.trim();
+  const expiresInHours = Number(els.shareExpiry.value) || 0;
+
+  if (access === 'restricted' && !allowedUsers) {
+    els.shareModalError.textContent = 'Enter at least one recipient bot @username (e.g. @alice_drive_bot).';
+    els.shareModalError.hidden = false;
+    els.shareUsersInput.focus();
+    return;
+  }
+  els.shareModalError.hidden = true;
+  setBusy(els.btnShareCreate, true, 'Creating…');
+
+  try {
+    const res = await workerJson('/share/create', {
+      method: 'POST',
+      jsonBody: {
+        file_internal_id: file.id,
+        file_name: file.file_name,
+        file_size: file.file_size,
+        mime_type: file.mime_type || 'application/octet-stream',
+        file_id: file.file_id || '',
+        chunk_count: Number(file.chunk_count) || 0,
+        chunk_manifest: file.chunk_manifest || null,
+        access,
+        allowed_users: access === 'restricted' ? allowedUsers : [],
+        expires_in_hours: expiresInHours,
+      },
+    });
+    if (!res.ok) {
+      els.shareModalError.textContent = res.error || 'Could not create share link.';
+      els.shareModalError.hidden = false;
+      return;
+    }
+    const url = shareUrlFor(res.share.id);
+    els.shareResultUrl.value = url;
+    els.shareResult.hidden = false;
+    state.sharedMine.unshift(res.share);
+    renderExistingSharesForFile(file.id);
+    copyText(url, 'Share link created and copied!');
+  } finally {
+    setBusy(els.btnShareCreate, false);
+  }
+});
 
 /* ---------------- Setup ---------------- */
 function extractToken(raw) {
@@ -1086,15 +1494,23 @@ function applyBotIdentity(bot) {
   els.botUsername.textContent = bot.username ? `@${bot.username}` : '';
   els.botAvatar.textContent = initial;
   els.btnAccount.textContent = initial;
-  if (bot.username) els.botTelegramLink.href = `https://t.me/${bot.username}`;
+  if (bot.username) {
+    els.botTelegramLink.href = `https://t.me/${bot.username}`;
+    els.btnCopyHandle.textContent = `Your handle: @${bot.username}`;
+    els.btnCopyHandle.hidden = false;
+  } else {
+    els.btnCopyHandle.hidden = true;
+  }
 }
+els.btnCopyHandle.addEventListener('click', () => {
+  if (state.bot?.username) copyText(`@${state.bot.username}`, `Copied @${state.bot.username}`);
+});
 async function refreshChatsUI() {
   setBusy(els.btnRefreshChats, true, 'Refreshing…');
   try {
     const json = await backendChats();
     els.chatsSelect.innerHTML = '';
     const chats = json.ok ? [...(json.chats || [])] : [];
-    // Include previously saved chat from IndexedDB cache even if getUpdates has no recent messages.
     const cached = await readDriveCache(state.tokenHash);
     if (cached?.storageChatId && !chats.some((c) => String(c.id) === String(cached.storageChatId))) {
       chats.unshift({
@@ -1110,9 +1526,7 @@ async function refreshChatsUI() {
         opt.textContent = c.title || 'Chat'; els.chatsSelect.appendChild(opt);
       });
       const preferred = state.storageChatId || cached?.storageChatId;
-      if (preferred && chats.some((c) => String(c.id) === String(preferred))) {
-        els.chatsSelect.value = String(preferred);
-      }
+      if (preferred && chats.some((c) => String(c.id) === String(preferred))) els.chatsSelect.value = String(preferred);
       els.noChatsHelp.hidden = true; els.chatsSelect.disabled = false; els.btnSetup.disabled = false;
     } else {
       const opt = document.createElement('option'); opt.value = ''; opt.textContent = 'No chats found'; opt.disabled = true; els.chatsSelect.appendChild(opt);
@@ -1155,7 +1569,15 @@ els.btnSetup.addEventListener('click', async () => {
     state.storageChatId = String(chatId);
     state.storageChatTitle = json.chat_title || chatTitle;
     saveSession();
+    els.setupShareBanner.hidden = true;
+
+    if (state.pendingShareId) {
+      await openShareLanding(state.pendingShareId);
+      return;
+    }
+
     enterApp();
+    fetchSharedLists();
     if (json.restored && (json.restored.files || json.restored.folders)) {
       const r = json.restored;
       toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'} from Telegram`);
@@ -1170,13 +1592,15 @@ els.btnLogout.addEventListener('click', () => {
   state.storageChatId = null; state.storageChatTitle = null;
   state.indexMessageId = null; state.indexFileId = null; state.indexUpdatedAt = null;
   state.files = []; state.folderRecords = []; state.explicitFolders = [];
+  state.sharedInbox = []; state.sharedMine = [];
   state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
-  clearSession(); closeSidebar(); closeMenu();
-  els.appView.hidden = true; els.setupView.hidden = false;
+  clearSession(); closeSidebar(); closeMenu(); updateSharedBadge();
+  els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;
+  els.setupShareBanner.hidden = true;
   els.step1.hidden = false; els.step2.hidden = true; els.tokenInput.value = '';
 });
 
-/* ---------------- Folders & rendering ---------------- */
+/* ---------------- Folders, Shared view & rendering ---------------- */
 function knownFolderPaths() {
   const known = new Set();
   const add = (p) => { let cur = p || ''; while (cur) { known.add(cur); cur = parentPath(cur); } };
@@ -1222,11 +1646,15 @@ els.btnSidebarClose.addEventListener('click', closeSidebar);
 els.sidebarScrim.addEventListener('click', closeSidebar);
 
 function renderNav() {
-  const recent = state.mode === 'recent' && !state.query;
-  els.navDrive.classList.toggle('is-active', !recent);
-  els.navRecent.classList.toggle('is-active', recent);
-  els.mNavDrive.classList.toggle('is-active', !recent);
-  els.mNavRecent.classList.toggle('is-active', recent);
+  const isDrive = state.mode === 'drive' || Boolean(state.query);
+  const isShared = state.mode === 'shared' && !state.query;
+  const isRecent = state.mode === 'recent' && !state.query;
+  els.navDrive.classList.toggle('is-active', isDrive);
+  els.navShared.classList.toggle('is-active', isShared);
+  els.navRecent.classList.toggle('is-active', isRecent);
+  els.mNavDrive.classList.toggle('is-active', isDrive);
+  els.mNavShared.classList.toggle('is-active', isShared);
+  els.mNavRecent.classList.toggle('is-active', isRecent);
   const total = state.files.reduce((sum, f) => sum + (f.file_size || 0), 0);
   els.storageSummary.textContent = state.files.length ? `${state.files.length} file${state.files.length === 1 ? '' : 's'} · ${formatSize(total)}` : 'No files yet';
   els.sidebarChat.textContent = state.storageChatTitle || state.bot?.username || '';
@@ -1237,7 +1665,7 @@ function renderTree() {
   const rows = [];
   const walk = (parent, depth) => {
     childrenOf(parent).forEach((p) => {
-      const active = state.mode === 'drive' && state.currentPath && isUnder(state.currentPath, p);
+      const active = state.mode === 'drive' && !state.query && state.currentPath && isUnder(state.currentPath, p);
       rows.push(`<button type="button" class="nav-item !py-2 ${active ? 'is-active' : ''}" style="padding-left:${1 + depth * 0.9}rem" data-tree-folder="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(baseName(p))}</span></button>`);
       walk(p, depth + 1);
     });
@@ -1248,6 +1676,7 @@ function renderTree() {
 function renderBreadcrumb() {
   els.btnBack.classList.toggle('hidden', !(state.mode === 'drive' && !state.query && state.currentPath));
   if (state.query) { els.breadcrumb.innerHTML = `<span class="truncate">Results for “${esc(state.query.trim())}”</span>`; return; }
+  if (state.mode === 'shared') { els.breadcrumb.innerHTML = '<span>Shared</span>'; return; }
   if (state.mode === 'recent') { els.breadcrumb.innerHTML = '<span>Recent</span>'; return; }
   const parts = state.currentPath ? state.currentPath.split('/') : [];
   let html = `<button type="button" class="max-w-[8rem] truncate rounded-lg px-1 hover:bg-black/5 dark:hover:bg-white/10 ${parts.length ? 'opacity-70 max-sm:hidden' : ''}" data-crumb="">My Drive</button>`;
@@ -1258,6 +1687,106 @@ function renderBreadcrumb() {
   });
   els.breadcrumb.innerHTML = html;
 }
+function renderSharedView() {
+  const isInbox = state.sharedSubTab === 'inbox';
+  els.tabSharedInbox.classList.toggle('is-active', isInbox);
+  els.tabSharedInbox.setAttribute('aria-selected', String(isInbox));
+  els.tabSharedMine.classList.toggle('is-active', !isInbox);
+  els.tabSharedMine.setAttribute('aria-selected', String(!isInbox));
+
+  const list = isInbox ? state.sharedInbox : state.sharedMine;
+  if (!list.length) {
+    els.sharedList.innerHTML = `
+      <div class="grid place-items-center rounded-2xl bg-white px-6 py-16 text-center ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
+        <p class="text-lg font-medium">${isInbox ? 'Nothing shared with you yet' : 'No active shared links'}</p>
+        <p class="mt-1 max-w-sm text-sm text-[#5f6368] dark:text-[#9aa0a6]">
+          ${isInbox
+            ? (state.bot?.username ? `Ask another user to share a file with @${esc(state.bot.username)} and it will appear here.` : 'Private files shared with your bot will appear here.')
+            : 'Open any file’s ⋮ menu and tap Share to create a link.'}
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  els.sharedList.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 divide-y divide-black/5 dark:divide-white/10">
+    ${list.map((s) => {
+      const meta = s.meta || {};
+      const sub = isInbox
+        ? `From @${s.owner_username || 'user'} · ${formatSize(meta.file_size)} · ${formatDate(s.created_at)}`
+        : `${s.access === 'restricted' ? `Private (${(s.allowed_users || []).map((u) => `@${u}`).join(', ')})` : 'Anyone with link'} · ${formatSize(meta.file_size)} · ${formatExpiry(s.expires_at)}`;
+      return `
+        <div class="file-row flex flex-wrap items-center gap-3 px-4 py-3 sm:flex-nowrap">
+          <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="${isInbox ? 'inbox' : 'mine'}">
+            ${fileSVG(meta, 'size-9')}
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+              <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">${esc(sub)}</span>
+            </span>
+          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            ${isInbox
+              ? `<button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
+                 <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>`
+              : `<button type="button" data-copy-share-row="${esc(s.id)}" class="viewer-chip">Copy link</button>
+                 <button type="button" data-revoke-share-row="${esc(s.id)}" class="viewer-chip !text-[#b3261e] dark:!text-[#f2b8b5]">Revoke</button>`}
+          </div>
+        </div>
+      `;
+    }).join('')}
+  </div>`;
+}
+els.tabSharedInbox.addEventListener('click', () => { state.sharedSubTab = 'inbox'; renderSharedView(); });
+els.tabSharedMine.addEventListener('click', () => { state.sharedSubTab = 'mine'; renderSharedView(); });
+els.sharedList.addEventListener('click', async (e) => {
+  const openBtn = e.target.closest('[data-open-share]');
+  if (openBtn) {
+    const src = openBtn.dataset.shareList === 'mine' ? state.sharedMine : state.sharedInbox;
+    const share = src.find((s) => s.id === openBtn.dataset.openShare);
+    if (!share) return;
+    if (isPreviewable(share.meta || {})) {
+      openPreview(share.meta, {
+        blobFetcher: (onProgress) => fetchSharedFileBlob(share, { onProgress }),
+        onDownload: () => downloadSharedFile(share),
+      });
+    } else {
+      downloadSharedFile(share);
+    }
+    return;
+  }
+  const saveBtn = e.target.closest('[data-save-share]');
+  if (saveBtn) {
+    const share = state.sharedInbox.find((s) => s.id === saveBtn.dataset.saveShare);
+    if (share) await saveSharedToMyDrive(share, saveBtn);
+    return;
+  }
+  const dlBtn = e.target.closest('[data-dl-share]');
+  if (dlBtn) {
+    const share = state.sharedInbox.find((s) => s.id === dlBtn.dataset.dlShare);
+    if (share) downloadSharedFile(share);
+    return;
+  }
+  const copyBtn = e.target.closest('[data-copy-share-row]');
+  if (copyBtn) {
+    copyText(shareUrlFor(copyBtn.dataset.copyShareRow), 'Share link copied');
+    return;
+  }
+  const revBtn = e.target.closest('[data-revoke-share-row]');
+  if (revBtn) {
+    const id = revBtn.dataset.revokeShareRow;
+    revBtn.disabled = true;
+    const res = await workerJson(`/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      state.sharedMine = state.sharedMine.filter((s) => s.id !== id);
+      renderSharedView();
+      toast('Share link revoked');
+    } else {
+      revBtn.disabled = false;
+      toast(res.error || 'Could not revoke link.');
+    }
+  }
+});
+
 function metaFor(item) {
   if (item.kind === 'folder') {
     const n = folderFileCount(item.path);
@@ -1299,6 +1828,16 @@ function renderItemGrid(items, container) {
   }).join('')}</div>`;
 }
 function renderContent() {
+  const showShared = state.mode === 'shared' && !state.query;
+  els.sharedSection.hidden = !showShared;
+  els.content.hidden = showShared;
+  els.layoutToggle.hidden = showShared;
+  if (showShared) {
+    renderSharedView();
+    els.btnClearSearch.hidden = true;
+    return;
+  }
+
   const { folders, files } = currentItems();
   const hasFolders = folders.length > 0; const hasFiles = files.length > 0;
   els.foldersSection.hidden = !hasFolders; els.filesSection.hidden = !hasFiles;
@@ -1319,9 +1858,16 @@ function renderContent() {
 }
 function renderAll() { renderNav(); renderTree(); renderBreadcrumb(); renderContent(); }
 function goDrive(path = '') { state.mode = 'drive'; state.currentPath = path; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
+async function goShared() {
+  state.mode = 'shared'; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 });
+  await fetchSharedLists();
+  if (state.mode === 'shared') renderSharedView();
+}
 function goRecent() { state.mode = 'recent'; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
 els.navDrive.addEventListener('click', () => goDrive(''));
 els.mNavDrive.addEventListener('click', () => goDrive(''));
+els.navShared.addEventListener('click', goShared);
+els.mNavShared.addEventListener('click', goShared);
 els.navRecent.addEventListener('click', goRecent);
 els.mNavRecent.addEventListener('click', goRecent);
 els.btnBack.addEventListener('click', () => goDrive(parentPath(state.currentPath)));
@@ -1353,7 +1899,7 @@ try {
 } catch (e) { state.view = innerWidth < 640 ? 'list' : 'grid'; }
 setView(state.view, false);
 
-/* Open items & preview */
+/* ---------------- Open items & Multi-format Viewer ---------------- */
 function itemFromKey(key) {
   if (key.startsWith('folder:')) { const path = key.slice(7); return { kind: 'folder', path, name: baseName(path) }; }
   const id = key.slice(5); const file = state.files.find((f) => f.id === id);
@@ -1365,37 +1911,67 @@ function openItem(item) {
   if (isPreviewable(item)) return openPreview(item);
   downloadFile(item.file || item);
 }
-let previewObjectUrl = null;
-let previewFile = null;
-async function openPreview(file) {
-  previewFile = file;
-  els.previewTitle.textContent = file.file_name;
-  els.previewDownload.href = '#';
-  const isImage = (file.mime_type || '').startsWith('image/') || EXT.image.includes(extOf(file.file_name));
-  els.previewImg.hidden = !isImage; els.previewVideo.hidden = isImage;
-  els.previewImg.removeAttribute('src'); els.previewVideo.removeAttribute('src');
-  if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
-  els.previewModal.hidden = false; document.body.style.overflow = 'hidden';
+
+let previewSessionId = 0;
+let previewCleanup = null;
+let previewDownloadAction = null;
+
+async function openPreview(file, { blobFetcher = null, onDownload = null } = {}) {
+  const mySession = ++previewSessionId;
+  if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
+  previewDownloadAction = onDownload || (() => downloadFile(file));
+
+  els.previewTitle.textContent = file.file_name || 'Preview';
+  els.previewToolbar.innerHTML = '';
+  els.previewBody.innerHTML = '';
+  els.previewBody.hidden = true;
+  els.previewLoading.hidden = false;
+  els.previewLoadingText.textContent = 'Loading preview…';
+  els.previewModal.hidden = false;
+  document.body.style.overflow = 'hidden';
   els.btnPreviewClose.focus({ preventScroll: true });
+
   try {
-    const blob = await backendFileBlob(file);
-    if (previewFile !== file || els.previewModal.hidden) return;
-    previewObjectUrl = URL.createObjectURL(blob);
-    if (isImage) els.previewImg.src = previewObjectUrl;
-    else { els.previewVideo.src = previewObjectUrl; els.previewVideo.play().catch(() => {}); }
+    const onProgress = (done, total) => {
+      if (mySession === previewSessionId && total > 1) {
+        els.previewLoadingText.textContent = `Loading part ${Math.min(done + 1, total)} of ${total}…`;
+      }
+    };
+    const blob = blobFetcher
+      ? await blobFetcher(onProgress)
+      : await backendFileBlob(file, { onProgress });
+    if (mySession !== previewSessionId || els.previewModal.hidden) return;
+
+    els.previewLoadingText.textContent = 'Rendering…';
+    const handle = await window.TGViewer.render(file, blob, els.previewBody, els.previewToolbar);
+    if (mySession !== previewSessionId || els.previewModal.hidden) {
+      handle?.cleanup?.();
+      return;
+    }
+    previewCleanup = handle?.cleanup || null;
+    els.previewLoading.hidden = true;
+    els.previewBody.hidden = false;
   } catch (e) {
-    if (previewFile === file) { closePreview(); toast(e.message || 'Could not load preview.'); }
+    if (mySession === previewSessionId) {
+      closePreview();
+      toast(e.message || 'Could not load preview.', 6000);
+    }
   }
 }
+
 function closePreview() {
-  previewFile = null;
-  els.previewImg.removeAttribute('src'); els.previewVideo.pause?.(); els.previewVideo.removeAttribute('src');
-  if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
-  els.previewModal.hidden = true; document.body.style.overflow = '';
+  previewSessionId++;
+  if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
+  previewDownloadAction = null;
+  els.previewBody.innerHTML = '';
+  els.previewToolbar.innerHTML = '';
+  els.previewModal.hidden = true;
+  document.body.style.overflow = '';
 }
 els.btnPreviewClose.addEventListener('click', closePreview);
 els.previewModal.addEventListener('click', (e) => { if (e.target === els.previewModal) closePreview(); });
-els.previewDownload.addEventListener('click', (e) => { e.preventDefault(); if (previewFile) downloadFile(previewFile); });
+els.previewDownload.addEventListener('click', (e) => { e.preventDefault(); previewDownloadAction?.(); });
+
 document.addEventListener('click', (e) => {
   const more = e.target.closest('[data-more]');
   if (more) { e.stopPropagation(); const item = itemFromKey(more.dataset.more); if (item) showItemMenu(more, item); return; }
@@ -1421,9 +1997,9 @@ function openMenu(anchor, items) {
     : `<button type="button" role="menuitem" data-menu-index="${i}" class="${item.danger ? 'menu-danger' : ''}">${icon(item.iconName, 'size-5 shrink-0')}<span>${esc(item.label)}</span></button>`).join('');
   els.menu.hidden = false;
   const r = anchor.getBoundingClientRect();
-  const w = Math.min(260, innerWidth - 24);
+  const w = Math.min(270, innerWidth - 24);
   const left = Math.max(12, Math.min(r.right - w, innerWidth - w - 12));
-  const estimatedH = items.filter((x) => !x.header).length * 44 + 20;
+  const estimatedH = items.filter((x) => !x.header).length * 44 + 28;
   let top = r.bottom + 6;
   if (top + estimatedH > innerHeight - 10) top = Math.max(10, r.top - estimatedH - 6);
   els.menu.style.left = `${left}px`; els.menu.style.top = `${top}px`; els.menu.style.width = `${w}px`;
@@ -1438,7 +2014,7 @@ document.addEventListener('click', (e) => { if (!els.menu.hidden && !e.target.cl
 addEventListener('resize', closeMenu);
 
 function showNewMenu(anchor) {
-  if (state.mode !== 'drive') { state.mode = 'drive'; state.query = ''; els.searchInput.value = ''; renderNav(); }
+  if (state.mode !== 'drive') { state.mode = 'drive'; state.query = ''; els.searchInput.value = ''; renderAll(); }
   openMenu(anchor, [
     { iconName: 'upload', label: 'Upload files', action: () => els.uploadInput.click() },
     { iconName: 'folder', label: 'Upload folder', action: () => els.folderInput.click() },
@@ -1447,6 +2023,7 @@ function showNewMenu(anchor) {
 }
 els.btnNew.addEventListener('click', () => { closeSidebar(); showNewMenu(els.btnNew); });
 els.mNavNew.addEventListener('click', (e) => showNewMenu(e.currentTarget));
+
 async function syncFromTelegram() {
   if (!state.token || !state.storageChatId) return;
   toast('Restoring from Telegram…', 2500);
@@ -1458,20 +2035,35 @@ async function syncFromTelegram() {
     toast(`Restored ${r.files} file${r.files === 1 ? '' : 's'} and ${r.folders} folder${r.folders === 1 ? '' : 's'}`);
   } catch (e) { toast(e.message || 'Could not restore from Telegram.', 7000); }
 }
+
 els.btnAccount.addEventListener('click', (e) => {
   const botLine = state.bot ? `${state.bot.first_name || state.bot.username || 'Bot'}${state.storageChatTitle ? ` · ${state.storageChatTitle}` : ''}` : 'Telegram bot';
-  openMenu(e.currentTarget, [
-    { header: esc(botLine) },
+  const items = [{ header: esc(botLine) }];
+  if (state.bot?.username) {
+    items.push({
+      iconName: 'share',
+      label: `Copy handle (@${state.bot.username})`,
+      action: () => copyText(`@${state.bot.username}`, `Copied @${state.bot.username}`),
+    });
+  }
+  items.push(
     { iconName: 'refresh', label: 'Restore from Telegram', action: () => syncFromTelegram() },
     { iconName: 'logout', label: 'Log out', action: () => els.btnLogout.click() },
-  ]);
+  );
+  openMenu(e.currentTarget, items);
 });
+
 function showItemMenu(anchor, item) {
   const isFolder = item.kind === 'folder';
   const items = [
     { iconName: isFolder ? 'folder' : 'eye', label: 'Open', action: () => openItem(item) },
   ];
-  if (!isFolder) items.push({ iconName: 'download', label: 'Download', action: () => downloadFile(item.file || item) });
+  if (!isFolder) {
+    items.push(
+      { iconName: 'download', label: 'Download', action: () => downloadFile(item.file || item) },
+      { iconName: 'share', label: 'Share', action: () => openShareModal(item.file || item) },
+    );
+  }
   items.push(
     { iconName: 'pencil', label: 'Rename', action: () => renamePrompt(item) },
     { iconName: 'move', label: 'Move to…', action: () => movePrompt(item) },
@@ -1638,89 +2230,50 @@ function targetFor(file, folderUpload, overridePath = null) {
 
 async function uploadOne(file, folderPath) {
   const chatId = String(state.storageChatId || '');
-  if (!chatId) {
-    finishUploadRow(file, false, 'No storage chat selected');
-    return false;
-  }
+  if (!chatId) { finishUploadRow(file, false, 'No storage chat selected'); return false; }
   const fileName = cleanFileName(file.name);
-  if (!fileName) {
-    finishUploadRow(file, false, 'Invalid file name');
-    return false;
-  }
+  if (!fileName) { finishUploadRow(file, false, 'Invalid file name'); return false; }
   const cleanFolder = cleanPath(folderPath || '');
-  if (cleanFolder === null) {
-    finishUploadRow(file, false, 'Invalid folder path');
-    return false;
-  }
+  if (cleanFolder === null) { finishUploadRow(file, false, 'Invalid folder path'); return false; }
   const mimeType = file.type || 'application/octet-stream';
 
-  // Single document upload for files <= 16 MiB (safely under Telegram's 20 MB getFile limit).
   if (file.size <= CHUNK_SIZE) {
     const res = await tgUploadDocument({
-      chatId,
-      blob: file,
-      fileName,
-      caption: fileName,
-      onProgress: (loaded, total) => {
-        if (total > 0) updateUploadRow(file, Math.min(99, Math.round((loaded / total) * 100)));
-      },
+      chatId, blob: file, fileName, caption: fileName,
+      onProgress: (loaded, total) => { if (total > 0) updateUploadRow(file, Math.min(99, Math.round((loaded / total) * 100))); },
     });
-    if (!res.ok) {
-      finishUploadRow(file, false, res.error || 'Upload failed');
-      return false;
-    }
+    if (!res.ok) { finishUploadRow(file, false, res.error || 'Upload failed'); return false; }
     const doc = res.result?.document || {};
-    if (!doc.file_id) {
-      finishUploadRow(file, false, 'Telegram did not return a file ID');
-      return false;
-    }
-    const uploadedAt = nowIso();
+    if (!doc.file_id) { finishUploadRow(file, false, 'Telegram did not return a file ID'); return false; }
     if (cleanFolder) ensureFolderLocal(cleanFolder);
     state.files.unshift({
-      id: makeId(),
-      file_name: fileName,
-      folder_path: cleanFolder,
-      file_id: String(doc.file_id),
-      file_size: Number(doc.file_size || file.size),
-      mime_type: mimeType,
-      message_id: Number(res.result?.message_id) || 0,
-      chat_id: chatId,
-      uploaded_at: uploadedAt,
-      chunk_count: 0,
-      chunk_manifest: null,
+      id: makeId(), file_name: fileName, folder_path: cleanFolder,
+      file_id: String(doc.file_id), file_size: Number(doc.file_size || file.size),
+      mime_type: mimeType, message_id: Number(res.result?.message_id) || 0,
+      chat_id: chatId, uploaded_at: nowIso(), chunk_count: 0, chunk_manifest: null,
     });
     await writeDriveCache();
     finishUploadRow(file, true, 'Done');
     return true;
   }
 
-  // Multi-chunk upload for files > 16 MiB.
   const chunkCount = Math.ceil(file.size / CHUNK_SIZE);
   const manifest = [];
   for (let i = 0; i < chunkCount; i++) {
     const start = i * CHUNK_SIZE;
     const end = Math.min(file.size, start + CHUNK_SIZE);
     const chunk = file.slice(start, end);
-    const caption = `${fileName} part ${i + 1}/${chunkCount}`;
     const res = await tgUploadDocument({
-      chatId,
-      blob: chunk,
-      fileName,
-      caption,
+      chatId, blob: chunk, fileName, caption: `${fileName} part ${i + 1}/${chunkCount}`,
       onProgress: (loaded, total) => {
         const partFrac = total > 0 ? loaded / total : 0;
-        const pct = Math.min(99, Math.round(((i + partFrac) / chunkCount) * 100));
-        updateUploadRow(file, pct);
+        updateUploadRow(file, Math.min(99, Math.round(((i + partFrac) / chunkCount) * 100)));
       },
     });
     if (!res.ok || !res.result?.document?.file_id) {
-      // Best-effort cleanup of partial chunks so the chat isn't left cluttered.
       for (const sent of manifest) {
         if (sent.telegram_message_id) {
-          tgCall('deleteMessage', {
-            jsonBody: { chat_id: chatId, message_id: sent.telegram_message_id },
-            maxAttempts: 1,
-          }).catch(() => {});
+          tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: sent.telegram_message_id }, maxAttempts: 1 }).catch(() => {});
         }
       }
       finishUploadRow(file, false, res.error || 'Upload failed');
@@ -1736,20 +2289,11 @@ async function uploadOne(file, folderPath) {
     updateUploadRow(file, Math.min(99, Math.round(((i + 1) / chunkCount) * 100)));
   }
 
-  const uploadedAt = nowIso();
   if (cleanFolder) ensureFolderLocal(cleanFolder);
   state.files.unshift({
-    id: makeId(),
-    file_name: fileName,
-    folder_path: cleanFolder,
-    file_id: '',
-    file_size: file.size,
-    mime_type: mimeType,
-    message_id: 0,
-    chat_id: chatId,
-    uploaded_at: uploadedAt,
-    chunk_count: manifest.length,
-    chunk_manifest: manifest,
+    id: makeId(), file_name: fileName, folder_path: cleanFolder,
+    file_id: '', file_size: file.size, mime_type: mimeType, message_id: 0,
+    chat_id: chatId, uploaded_at: nowIso(), chunk_count: manifest.length, chunk_manifest: manifest,
   });
   await writeDriveCache();
   finishUploadRow(file, true, 'Done');
@@ -1782,20 +2326,11 @@ async function queueUploads(fileList, folderUpload = false, targetOverride = nul
   let successes = 0; let failures = 0;
   for (const file of files) {
     ensureUploadRow(file);
-    if (file.size === 0) {
-      finishUploadRow(file, false, "Empty files aren't supported"); failures++; continue;
-    }
+    if (file.size === 0) { finishUploadRow(file, false, "Empty files aren't supported"); failures++; continue; }
     const ok = await uploadOne(file, targetFor(file, folderUpload, targetOverride));
-    if (ok) {
-      successes++;
-      renderAll();
-    } else {
-      failures++;
-    }
+    if (ok) { successes++; renderAll(); } else failures++;
   }
-  if (successes) {
-    await syncIndexBestEffort();
-  }
+  if (successes) await syncIndexBestEffort();
   if (!failures) setTimeout(() => { els.uploadPanel.hidden = true; toast(successes === 1 ? 'File uploaded' : `${successes} files uploaded`); }, 900);
   else toast(failures === 1 ? "One upload didn't work" : `${failures} uploads didn't work`, 6000);
 }
@@ -1826,7 +2361,9 @@ document.addEventListener('paste', (e) => {
 /* ---------------- Enter, keyboard, install, init ---------------- */
 function enterApp() {
   state.appActive = true;
-  els.setupView.hidden = true; els.appView.hidden = false;
+  els.shareView.hidden = true;
+  els.setupView.hidden = true;
+  els.appView.hidden = false;
   document.title = 'My Drive — Telegram Cloud';
   if (deferredInstallPrompt) els.installBar.hidden = false;
   renderAll();
@@ -1835,6 +2372,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (state.appActive) { els.searchInput.focus(); els.searchInput.select(); } }
   if (e.key === 'Escape') {
     if (!els.previewModal.hidden) closePreview();
+    else if (!els.shareModal.hidden) closeShareModal();
     else if (!els.deleteModal.hidden) closeDelete();
     else if (!els.moveModal.hidden) closeMove();
     else if (!els.promptModal.hidden) closePrompt();
@@ -1861,26 +2399,35 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('./service-wo
     setupError(WORKER_CONFIG_HINT);
     return;
   }
+
+  const shareParam = new URLSearchParams(location.search).get('share')?.trim() || '';
   const saved = loadSession();
-  if (!saved?.token) { els.tokenInput.focus({ preventScroll: true }); return; }
+  if (saved?.token) {
+    state.token = saved.token;
+    state.tokenHash = await computeTokenHash(saved.token);
+    state.storageChatId = saved.storageChatId ? String(saved.storageChatId) : null;
+    state.storageChatTitle = saved.storageChatTitle || null;
+    if (saved.bot) applyBotIdentity(saved.bot);
 
-  state.token = saved.token;
-  state.tokenHash = await computeTokenHash(saved.token);
-  state.storageChatId = saved.storageChatId ? String(saved.storageChatId) : null;
-  state.storageChatTitle = saved.storageChatTitle || null;
-  if (saved.bot) applyBotIdentity(saved.bot);
-
-  const cached = await readDriveCache(state.tokenHash);
-  if (cached && (!state.storageChatId || String(cached.storageChatId) === state.storageChatId)) {
-    state.storageChatId = state.storageChatId || (cached.storageChatId ? String(cached.storageChatId) : null);
-    state.storageChatTitle = state.storageChatTitle || cached.storageChatTitle || null;
-    state.files = Array.isArray(cached.files) ? cached.files : [];
-    setFolderRecords(cached.folders || []);
-    state.indexMessageId = cached.indexMessageId || null;
-    state.indexFileId = cached.indexFileId || null;
-    state.indexUpdatedAt = cached.indexUpdatedAt || null;
-    if (!state.bot && cached.botUsername) applyBotIdentity({ username: cached.botUsername, first_name: cached.botUsername });
+    const cached = await readDriveCache(state.tokenHash);
+    if (cached && (!state.storageChatId || String(cached.storageChatId) === state.storageChatId)) {
+      state.storageChatId = state.storageChatId || (cached.storageChatId ? String(cached.storageChatId) : null);
+      state.storageChatTitle = state.storageChatTitle || cached.storageChatTitle || null;
+      state.files = Array.isArray(cached.files) ? cached.files : [];
+      setFolderRecords(cached.folders || []);
+      state.indexMessageId = cached.indexMessageId || null;
+      state.indexFileId = cached.indexFileId || null;
+      state.indexUpdatedAt = cached.indexUpdatedAt || null;
+      if (!state.bot && cached.botUsername) applyBotIdentity({ username: cached.botUsername, first_name: cached.botUsername });
+    }
   }
+
+  if (shareParam) {
+    await openShareLanding(shareParam);
+    return;
+  }
+
+  if (!saved?.token) { els.tokenInput.focus({ preventScroll: true }); return; }
 
   if (state.storageChatId) {
     saveSession();

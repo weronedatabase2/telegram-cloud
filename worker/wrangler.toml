@@ -5,3 +5,7 @@ compatibility_date = "2026-01-01"
 [vars]
 # Restrict CORS to your GitHub Pages / custom domain(s), comma-separated.
 ALLOWED_ORIGINS = "https://weronedatabase2.github.io"
+
+[[kv_namespaces]]
+binding = "SHARES_KV"
+id = "602bbe68c4d047c9a7fd8ab5b3e06585"

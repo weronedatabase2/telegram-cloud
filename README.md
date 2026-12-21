@@ -90,12 +90,16 @@ public/
 | `GET` / `POST` | `/bot/:method` | Streams allowlisted Bot API calls (`getMe`, `getUpdates`, `getChat`, `sendDocument`, `getFile`, `pinChatMessage`, `deleteMessage`, `editMessageCaption`) using `X-Bot-Token` |
 | `GET` | `/file/:filePath` | Streams Telegram file bytes with CORS headers using `X-Bot-Token` |
 
-## Interface
+## Interface & Features
 
 - Google Drive–style layout built with vendored Tailwind CSS (`public/tailwind.js`, no CDN required).
 - **New** menu (upload files, upload a folder, or create a folder), drag & drop (including directly onto folders), paste-to-upload, and `Ctrl/Cmd+K` or `/` to search.
-- **Grid** and **List** views, image & video preview modal, light/dark mode toggle, and mobile bottom navigation.
-- Installable as a standalone **PWA** on Android, iOS, and desktop.
+- **File Sharing** (backed by Cloudflare KV + AES-256-GCM encryption via `SHARE_SECRET`, never exposing your bot token):
+  - **Anyone with the link:** guests can preview or download directly; logged-in app users also get **Save to My Drive** (copies the file into their own Telegram Drive).
+  - **Only specific app users:** restrict access to specific Telegram Cloud bot `@usernames` (verified via Telegram `getMe`). Shared files automatically appear in each recipient's **Shared with me** tab, and owners can set expiration or **Revoke** links anytime.
+- **In-Browser File Viewer** (`public/viewer.js` + lazy-loaded offline parsers in `public/vendor/`):
+  - Images (with zoom), Video, Audio, PDF, Markdown (rendered/raw), CSV/TSV (filterable table), sandboxed HTML, Text/Code/JSON (pretty print & wrap), Fonts, ZIP archives (browse & extract individual files), and Office documents (`.docx`, `.xlsx`/`.xls`/`.ods`, `.pptx`, `.odt`).
+- **Grid** and **List** views, light/dark mode toggle, mobile bottom navigation, and installable as a standalone **PWA**.
 
 ## Security notes
 
