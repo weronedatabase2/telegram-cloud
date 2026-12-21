@@ -10,7 +10,7 @@
  *  - Live smoothed MB/s transfer speed and ETA
  */
 (() => {
-  const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB (fast & timeout-safe on mobile/Wi-Fi, < 20 MB Telegram getFile limit)
+  const CHUNK_SIZE = 18 * 1024 * 1024; // 18 MiB: ~2x fewer Telegram msgs/GB (avoids 20 msg/min flood limit) while safely under 20 MB getFile cap
   const INITIAL_UPLOAD_CONCURRENCY = 2;
   const MAX_UPLOAD_CONCURRENCY = 3;
   const MAX_DOWNLOAD_CONCURRENCY = 4;
@@ -176,6 +176,23 @@
     };
   }
 
+  function extractRateLimitSeconds(status, payload, rawText) {
+    const desc = String(payload?.description || payload?.error || rawText || '');
+    const paramRetry = Number(payload?.parameters?.retry_after);
+    const match = desc.match(/retry[\s_]+after[\s:]+(\d+)/i) || desc.match(/flood_wait_(\d+)/i);
+    const parsedFromText = match ? Number(match[1]) : 0;
+    const isRateLimit =
+      status === 429 ||
+      payload?.error_code === 429 ||
+      (Number.isFinite(paramRetry) && paramRetry > 0) ||
+      /too\s+many\s+requests|flood_wait|retry[\s_]+after/i.test(desc);
+    if (!isRateLimit) return 0;
+    const secs = (Number.isFinite(paramRetry) && paramRetry > 0)
+      ? paramRetry
+      : (Number.isFinite(parsedFromText) && parsedFromText > 0 ? parsedFromText : 5);
+    return Math.min(Math.max(Math.ceil(secs) + 1, 2), 65);
+  }
+
   function formatUploadFailure(status, payload, rawText, fallback) {
     const desc = payload?.error || payload?.description;
     if (desc) return status ? `HTTP ${status}: ${desc}` : String(desc);
@@ -197,7 +214,7 @@
       fd.append('document', blob, fileName);
 
       const xhr = new XMLHttpRequest();
-      xhr.timeout = 120000;
+      xhr.timeout = 180000;
       const onAbort = () => xhr.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -491,10 +508,11 @@
     const tracker = createSpeedTracker();
     const totalSize = file.size;
 
-    // Fast path: single-document upload (<= 10 MiB)
+    // Fast path: single-document upload (<= 18 MiB)
     if (totalSize <= CHUNK_SIZE) {
       let lastLoaded = 0;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      let rateHits = 0;
+      for (let attempt = 0; attempt < 6; attempt++) {
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const { status, payload, rawText } = await xhrPostDocument({
           workerUrl, token, chatId, blob: file, fileName, caption: fileName,
@@ -517,14 +535,16 @@
             chunk_manifest: null,
           };
         }
-        if (status === 429 && attempt < 4) {
-          const wait = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 2, 1), 30);
-          controller.onProgress({ loaded: lastLoaded, total: totalSize, pct: Math.round((lastLoaded / totalSize) * 100), rate: 0, eta: 0, note: `Rate limited · retrying in ${wait}s` });
-          await sleepMs(wait * 1000, controller.signal);
+        const waitSec = extractRateLimitSeconds(status, payload, rawText);
+        if (waitSec > 0 && rateHits < 12) {
+          rateHits++;
+          attempt--; // rate-limit waits don't consume network retry budget
+          controller.onProgress({ loaded: lastLoaded, total: totalSize, pct: Math.round((lastLoaded / totalSize) * 100), rate: 0, eta: 0, note: `Telegram rate limit · resuming in ${waitSec}s` });
+          await sleepMs(waitSec * 1000, controller.signal);
           continue;
         }
-        if ((status === 0 || status >= 500) && attempt < 4) {
-          controller.onProgress({ loaded: lastLoaded, total: totalSize, pct: Math.round((lastLoaded / totalSize) * 100), rate: 0, eta: 0, note: `Retrying (${attempt + 2}/5)…` });
+        if ((status === 0 || status >= 500) && attempt < 5) {
+          controller.onProgress({ loaded: lastLoaded, total: totalSize, pct: Math.round((lastLoaded / totalSize) * 100), rate: 0, eta: 0, note: `Retrying (${attempt + 2}/6)…` });
           await sleepMs(1000 * Math.pow(2, attempt), controller.signal);
           continue;
         }
@@ -597,6 +617,8 @@
     };
 
     let concurrency = INITIAL_UPLOAD_CONCURRENCY;
+    let maxAllowedConcurrency = MAX_UPLOAD_CONCURRENCY;
+    let pacingDelayMs = 0;
     let cleanStreak = 0;
     let cooldownUntil = 0;
     let queuePos = 0;
@@ -611,14 +633,16 @@
       const chunkUploadName = `${fileName}.part${String(idx + 1).padStart(4, '0')}.bin`;
       const caption = `${fileName} part ${idx + 1}/${chunkCount}`;
 
+      let rateHits = 0;
       for (let attempt = 0; attempt < 6; attempt++) {
         await controller.waitIfPaused(() => tracker.reset(currentLoaded()));
         if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
         const waitMs = cooldownUntil - Date.now();
         if (waitMs > 0) {
-          emitProgress(`Cooling down (${Math.ceil(waitMs / 1000)}s)…`);
+          emitProgress(`Telegram rate limit · resuming in ${Math.ceil(waitMs / 1000)}s…`);
           await sleepMs(waitMs, controller.signal);
+          tracker.reset(currentLoaded());
         }
 
         const chunkStartedAt = performance.now();
@@ -651,24 +675,32 @@
             cleanStreak = 0;
           } else {
             cleanStreak++;
-            if (cleanStreak >= 4 && elapsedSec < 6 && concurrency < MAX_UPLOAD_CONCURRENCY) {
+            if (cleanStreak >= 6 && elapsedSec < 6 && concurrency < maxAllowedConcurrency) {
               concurrency++;
               cleanStreak = 0;
             }
           }
           await persistCheckpoint();
           emitProgress();
+          if (pacingDelayMs > 0 && queuePos < pendingIndices.length) {
+            await sleepMs(pacingDelayMs, controller.signal);
+          }
           return;
         }
 
         inFlightBytes.delete(idx);
-        if (status === 429 && attempt < 5) {
+        const waitSec = extractRateLimitSeconds(status, payload, rawText);
+        if (waitSec > 0 && rateHits < 15) {
+          rateHits++;
+          attempt--; // rate-limit waits are normal for huge Telegram uploads; don't exhaust error retries
           cleanStreak = 0;
-          concurrency = Math.max(1, concurrency - 1);
-          const waitSec = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 2, 1), 30);
+          concurrency = 1;
+          maxAllowedConcurrency = Math.min(maxAllowedConcurrency, 2);
+          pacingDelayMs = Math.min(pacingDelayMs ? pacingDelayMs + 500 : 1200, 3500);
           cooldownUntil = Math.max(cooldownUntil, Date.now() + waitSec * 1000);
-          emitProgress(`Rate limited · slowing down (${waitSec}s)`);
+          emitProgress(`Telegram rate limit · resuming in ${waitSec}s`);
           await sleepMs(waitSec * 1000, controller.signal);
+          tracker.reset(currentLoaded());
           continue;
         }
         if ((status === 0 || status >= 500) && attempt < 5) {
@@ -792,6 +824,7 @@
       const uploadName = isChunked ? `${fileName}.part${String(idx + 1).padStart(4, '0')}.bin` : fileName;
       const caption = isChunked && chunkCount > 1 ? `${fileName} part ${idx + 1}/${chunkCount}` : fileName;
 
+      let rateHits = 0;
       for (let attempt = 0; attempt < 5; attempt++) {
         await controller.waitIfPaused(() => tracker.reset(doneBytes));
         const { status, payload, rawText } = await xhrPostDocument({
@@ -817,9 +850,12 @@
           emit();
           return;
         }
-        if (status === 429 && attempt < 4) {
-          const wait = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 2, 1), 30);
-          await sleepMs(wait * 1000, controller.signal);
+        const waitSec = extractRateLimitSeconds(status, payload, rawText);
+        if (waitSec > 0 && rateHits < 15) {
+          rateHits++;
+          attempt--;
+          emit(`Telegram rate limit · resuming in ${waitSec}s`);
+          await sleepMs(waitSec * 1000, controller.signal);
           continue;
         }
         if ((status === 0 || status >= 500) && attempt < 4) {

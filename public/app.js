@@ -63,8 +63,8 @@ const THEME_KEY = 'tg-theme-pref';
 const IDB_NAME = 'telegram-cloud-cache-v1';
 const IDB_STORE = 'drives';
 
-// 10 MiB chunks (defined in transfers.js): fast & timeout-safe, < 20 MB Telegram getFile limit.
-const CHUNK_SIZE = window.TGTransfers?.CHUNK_SIZE || (10 * 1024 * 1024);
+// 18 MiB chunks (defined in transfers.js): minimizes Telegram messages/GB while staying safely under 20 MB getFile limit.
+const CHUNK_SIZE = window.TGTransfers?.CHUNK_SIZE || (18 * 1024 * 1024);
 const PREVIEW_SOFT_MAX_BYTES = 300 * 1024 * 1024; // avoid buffering huge multi-GB files into preview RAM
 const INDEX_FILE_NAME = 'telegram-cloud-index.json';
 const INDEX_CAPTION_MARKER = 'Telegram Cloud index';
@@ -498,9 +498,9 @@ async function tgCall(method, { params = null, jsonBody = null, tokenOverride = 
     try { payload = await res.json(); } catch (e) {}
     if (res.ok && payload && payload.ok) return payload;
 
-    if (res.status === 429 && attempt < maxAttempts - 1) {
-      const retryAfter = Number(payload?.parameters?.retry_after) || 1;
-      await sleepMs(Math.min(Math.max(retryAfter, 1), 30) * 1000);
+    const retryAfter = extractTgRetryAfter(res.status, payload);
+    if (retryAfter > 0 && attempt < maxAttempts - 1) {
+      await sleepMs(retryAfter * 1000);
       continue;
     }
     if (res.status >= 500 && attempt < maxAttempts - 1) {
@@ -514,6 +514,23 @@ async function tgCall(method, { params = null, jsonBody = null, tokenOverride = 
     };
   }
   return { ok: false, error: friendlyTelegramError(429, null, token) };
+}
+
+function extractTgRetryAfter(status, payload) {
+  const desc = String(payload?.description || payload?.error || '');
+  const paramRetry = Number(payload?.parameters?.retry_after);
+  const match = desc.match(/retry[\s_]+after[\s:]+(\d+)/i) || desc.match(/flood_wait_(\d+)/i);
+  const fromText = match ? Number(match[1]) : 0;
+  const isRate =
+    status === 429 ||
+    payload?.error_code === 429 ||
+    (Number.isFinite(paramRetry) && paramRetry > 0) ||
+    /too\s+many\s+requests|flood_wait|retry[\s_]+after/i.test(desc);
+  if (!isRate) return 0;
+  const secs = (Number.isFinite(paramRetry) && paramRetry > 0)
+    ? paramRetry
+    : (Number.isFinite(fromText) && fromText > 0 ? fromText : 3);
+  return Math.min(Math.max(Math.ceil(secs) + 1, 2), 65);
 }
 
 function xhrSendDocument(formData, token, onProgress) {
@@ -548,9 +565,9 @@ async function tgUploadDocument({ chatId, blob, fileName, caption, onProgress = 
 
     const { status, payload } = await xhrSendDocument(fd, token, onProgress);
     if (status >= 200 && status < 300 && payload && payload.ok) return payload;
-    if (status === 429 && attempt < maxAttempts - 1) {
-      const retryAfter = Number(payload?.parameters?.retry_after) || 1;
-      await sleepMs(Math.min(Math.max(retryAfter, 1), 30) * 1000);
+    const retryAfter = extractTgRetryAfter(status, payload);
+    if (retryAfter > 0 && attempt < maxAttempts - 1) {
+      await sleepMs(retryAfter * 1000);
       continue;
     }
     if ((status === 0 || status >= 500) && attempt < maxAttempts - 1) {

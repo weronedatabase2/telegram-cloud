@@ -44,7 +44,7 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.4.0';
+const VERSION = '2.4.1';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -828,8 +828,12 @@ async function resolveTelegramFilePath(ownerToken, tgFileId) {
       });
       return { ok: true, filePath, fileSize };
     }
-    if (res.status === 429 && attempt < 2) {
-      const wait = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 1, 1), 10);
+    const desc = String(payload?.description || '');
+    const match = desc.match(/retry[\s_]+after[\s:]+(\d+)/i);
+    const isRate = res.status === 429 || payload?.error_code === 429 || /too\s+many\s+requests|retry[\s_]+after/i.test(desc);
+    if (isRate && attempt < 2) {
+      const parsed = Number(payload?.parameters?.retry_after) || (match ? Number(match[1]) : 1);
+      const wait = Math.min(Math.max(parsed + 1, 1), 15);
       await new Promise((r) => setTimeout(r, wait * 1000));
       continue;
     }
