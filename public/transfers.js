@@ -486,6 +486,7 @@
     folderPath,
     controller, // { signal, isPaused(), waitIfPaused(), onProgress(...) }
     onDeleteMessage,
+    onDeleteMessages,
   }) {
     const tracker = createSpeedTracker();
     const totalSize = file.size;
@@ -724,9 +725,12 @@
       if (err?.name === 'AbortError') {
         // Explicit Cancel: remove checkpoint and best-effort clean up partial Telegram chunks
         await deletePendingUpload(fpKey);
-        if (onDeleteMessage) {
-          for (const entry of completedMap.values()) {
-            if (entry.telegram_message_id) onDeleteMessage(entry.telegram_message_id);
+        const msgIds = [...completedMap.values()].map((e) => e.telegram_message_id).filter(Boolean);
+        if (msgIds.length) {
+          if (onDeleteMessages) {
+            onDeleteMessages(msgIds);
+          } else if (onDeleteMessage) {
+            for (const id of msgIds) onDeleteMessage(id);
           }
         }
       }

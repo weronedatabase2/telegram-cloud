@@ -35,21 +35,30 @@ const ALLOWED_METHODS = new Set([
   'getFile',
   'pinChatMessage',
   'deleteMessage',
+  'deleteMessages',
   'editMessageCaption',
 ]);
 
 const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
 const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
+const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.3.1';
+const VERSION = '2.4.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
+const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
+const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
+const STREAM_KV_TTL_SECONDS = 4 * 3600;
+const STREAM_MAX_OPEN_RANGE = 4 * 1024 * 1024;   // 4 MiB cap for open-ended Range: bytes=start-
+const STREAM_MAX_FINITE_RANGE = 8 * 1024 * 1024; // 8 MiB cap for explicit Range: bytes=start-end
 const VERIFY_NONCE_TTL_SECONDS = 600;
 const MAX_ALLOWED_USERS = 50;
 const MAX_EXPIRY_HOURS = 24 * 365;
 
-// Short-lived per-isolate cache for Telegram getMe verification.
+// Short-lived per-isolate caches.
 const identityCache = new Map();
+const filePathCache = new Map();
+const streamCache = new Map();
 
 function parseAllowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === 'string' ? env.ALLOWED_ORIGINS.trim() : '';
@@ -65,7 +74,7 @@ function resolveCors(request, env) {
   const allowed = parseAllowedOrigins(env);
   const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
   const baseHeaders = {
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Bot-Token, Range',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition, Content-Range, Accept-Ranges',
     'Access-Control-Max-Age': '86400',
@@ -793,6 +802,13 @@ async function handleShareGet(request, shareId, env, corsHeaders) {
 }
 
 async function resolveTelegramFilePath(ownerToken, tgFileId) {
+  const tokenHash = await sha256Hex(ownerToken);
+  const cacheKey = `${tokenHash}:${tgFileId}`;
+  const cached = filePathCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return { ok: true, filePath: cached.filePath, fileSize: cached.fileSize };
+  }
+
   const url = `https://api.telegram.org/bot${ownerToken}/getFile?file_id=${encodeURIComponent(tgFileId)}`;
   for (let attempt = 0; attempt < 3; attempt++) {
     let res;
@@ -802,7 +818,15 @@ async function resolveTelegramFilePath(ownerToken, tgFileId) {
     let payload = {};
     try { payload = await res.json(); } catch (err) {}
     if (res.ok && payload.ok && payload.result?.file_path) {
-      return { ok: true, filePath: payload.result.file_path };
+      const filePath = payload.result.file_path;
+      const fileSize = Number(payload.result.file_size) || 0;
+      if (filePathCache.size > 500) filePathCache.clear();
+      filePathCache.set(cacheKey, {
+        filePath,
+        fileSize,
+        expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
+      });
+      return { ok: true, filePath, fileSize };
     }
     if (res.status === 429 && attempt < 2) {
       const wait = Math.min(Math.max(Number(payload?.parameters?.retry_after) || 1, 1), 10);
@@ -812,10 +836,568 @@ async function resolveTelegramFilePath(ownerToken, tgFileId) {
     return {
       ok: false,
       status: res.status === 404 ? 404 : 502,
-      error: 'Could not fetch this shared file from Telegram (it may have been deleted by the owner).',
+      error: 'Could not fetch this file from Telegram (it may have been deleted).',
     };
   }
   return { ok: false, status: 429, error: 'Telegram rate limit reached. Try again in a moment.' };
+}
+
+function inferStreamMimeType(fileName, declaredMime) {
+  const mime = String(declaredMime || '').trim().toLowerCase();
+  const base = String(fileName || '').toLowerCase().trim();
+  const dot = base.lastIndexOf('.');
+  const ext = dot > 0 ? base.slice(dot + 1) : '';
+  const byExt = {
+    mp4: 'video/mp4',
+    m4v: 'video/mp4',
+    mov: 'video/mp4',
+    webm: 'video/webm',
+    ogv: 'video/ogg',
+    mkv: 'video/x-matroska',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    opus: 'audio/ogg',
+    flac: 'audio/flac',
+    aac: 'audio/aac',
+    weba: 'audio/webm',
+  };
+  // Prefer browser-compatible MP4 container MIME for .mov (H.264/HEVC) when declared as quicktime or generic.
+  if (ext === 'mov' && (!mime || mime === 'application/octet-stream' || mime === 'video/quicktime')) {
+    return 'video/mp4';
+  }
+  if (mime && mime !== 'application/octet-stream' && mime !== 'binary/octet-stream') {
+    return mime;
+  }
+  return byExt[ext] || 'application/octet-stream';
+}
+
+function parseHttpRange(rangeHeader, totalSize) {
+  if (!rangeHeader) return { kind: 'none' };
+  const m = String(rangeHeader).trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return { kind: 'invalid' };
+  const [, rawStart, rawEnd] = m;
+  if (rawStart === '' && rawEnd === '') return { kind: 'invalid' };
+  if (totalSize <= 0) return { kind: 'invalid' };
+
+  if (rawStart === '') {
+    // Suffix range: bytes=-N (last N bytes)
+    const suffix = parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { kind: 'invalid' };
+    const start = Math.max(0, totalSize - suffix);
+    return { kind: 'finite', start, end: totalSize - 1 };
+  }
+
+  const start = parseInt(rawStart, 10);
+  if (!Number.isFinite(start) || start < 0 || start >= totalSize) {
+    return { kind: 'unsatisfiable' };
+  }
+
+  if (rawEnd === '') {
+    return { kind: 'open', start, end: totalSize - 1 };
+  }
+
+  const end = Math.min(parseInt(rawEnd, 10), totalSize - 1);
+  if (!Number.isFinite(end) || end < start) return { kind: 'invalid' };
+  return { kind: 'finite', start, end };
+}
+
+async function normalizeStreamChunks(token, fileId, chunkManifest, declaredTotalSize) {
+  const rawChunks = Array.isArray(chunkManifest) && chunkManifest.length
+    ? [...chunkManifest]
+        .sort((a, b) => (Number(a?.chunk_index) || 0) - (Number(b?.chunk_index) || 0))
+        .map((m) => ({
+          file_id: String(m?.telegram_file_id || '').trim(),
+          size: Number(m?.chunk_size) || 0,
+        }))
+        .filter((c) => c.file_id)
+    : (fileId ? [{ file_id: String(fileId).trim(), size: Number(declaredTotalSize) || 0 }] : []);
+
+  if (!rawChunks.length) return { ok: false, status: 400, error: 'Missing Telegram file references for streaming.' };
+
+  // Resolve any missing chunk sizes via cached getFile (rare; only for legacy manifests without chunk_size).
+  for (const chunk of rawChunks) {
+    if (chunk.size <= 0) {
+      const info = await resolveTelegramFilePath(token, chunk.file_id);
+      if (!info.ok) return info;
+      if (info.fileSize > 0) chunk.size = info.fileSize;
+    }
+  }
+
+  let offset = 0;
+  const segments = [];
+  for (const chunk of rawChunks) {
+    if (chunk.size <= 0) {
+      return { ok: false, status: 502, error: 'Could not determine chunk byte size for streaming.' };
+    }
+    segments.push({
+      file_id: chunk.file_id,
+      size: chunk.size,
+      start: offset,
+      end: offset + chunk.size - 1,
+    });
+    offset += chunk.size;
+  }
+
+  return { ok: true, segments, totalSize: offset };
+}
+
+function findSegmentIndex(segments, byteOffset) {
+  let lo = 0;
+  let hi = segments.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const seg = segments[mid];
+    if (byteOffset < seg.start) hi = mid - 1;
+    else if (byteOffset > seg.end) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+async function fetchTelegramSlice(token, tgFileId, localStart, localEnd) {
+  const resolved = await resolveTelegramFilePath(token, tgFileId);
+  if (!resolved.ok) return resolved;
+
+  const encodedPath = String(resolved.filePath).split('/').map(encodeURIComponent).join('/');
+  const upstreamUrl = `https://api.telegram.org/file/bot${token}/${encodedPath}`;
+  const reqHeaders = new Headers();
+  if (localStart != null && localEnd != null) {
+    reqHeaders.set('Range', `bytes=${localStart}-${localEnd}`);
+  }
+
+  let upstream;
+  try {
+    upstream = await fetch(upstreamUrl, { method: 'GET', headers: reqHeaders });
+  } catch (err) {
+    return { ok: false, status: 502, error: 'Could not reach Telegram file server.' };
+  }
+
+  if (!upstream.ok && upstream.status !== 206) {
+    // Cached file_path may have expired (>1h); invalidate and retry once.
+    const tokenHash = await sha256Hex(token);
+    filePathCache.delete(`${tokenHash}:${tgFileId}`);
+    if (upstream.status === 404) {
+      const fresh = await resolveTelegramFilePath(token, tgFileId);
+      if (fresh.ok && fresh.filePath !== resolved.filePath) {
+        const freshEncoded = String(fresh.filePath).split('/').map(encodeURIComponent).join('/');
+        try {
+          upstream = await fetch(`https://api.telegram.org/file/bot${token}/${freshEncoded}`, {
+            method: 'GET',
+            headers: reqHeaders,
+          });
+        } catch (err) {}
+      }
+    }
+  }
+
+  if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+    return {
+      ok: false,
+      status: upstream?.status === 404 ? 404 : 502,
+      error: 'Telegram could not serve that media segment.',
+    };
+  }
+
+  // If upstream honored Range (206) or no sub-slice was requested, pass stream straight through!
+  if (upstream.status === 206 || localStart == null || localEnd == null) {
+    return { ok: true, body: upstream.body };
+  }
+
+  // Fallback when upstream returns 200 OK instead of 206: stream-slice [localStart, localEnd] with constant RAM.
+  const wantStart = localStart;
+  const wantEndExclusive = localEnd + 1;
+  const reader = upstream.body.getReader();
+  let pos = 0;
+
+  const sliced = new ReadableStream({
+    async pull(controller) {
+      try {
+        while (pos < wantEndExclusive) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          if (!value || !value.byteLength) continue;
+          const chunkStart = pos;
+          const chunkEnd = pos + value.byteLength;
+          pos = chunkEnd;
+          if (chunkEnd <= wantStart) continue;
+          const sliceFrom = Math.max(0, wantStart - chunkStart);
+          const sliceTo = Math.min(value.byteLength, wantEndExclusive - chunkStart);
+          if (sliceTo > sliceFrom) {
+            controller.enqueue(value.subarray(sliceFrom, sliceTo));
+            if (pos >= wantEndExclusive) {
+              try { await reader.cancel(); } catch (e) {}
+              controller.close();
+            }
+            return;
+          }
+        }
+        try { await reader.cancel(); } catch (e) {}
+        controller.close();
+      } catch (err) {
+        try { await reader.cancel(); } catch (e) {}
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      try { await reader.cancel(); } catch (e) {}
+    },
+  });
+
+  return { ok: true, body: sliced };
+}
+
+async function serveMultiChunkMediaStream(request, descriptor, corsHeaders) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  const normalized = await normalizeStreamChunks(
+    descriptor.token,
+    descriptor.file_id,
+    descriptor.chunk_manifest,
+    descriptor.file_size
+  );
+  if (!normalized.ok) {
+    return jsonResponse({ ok: false, error: normalized.error }, normalized.status || 502, corsHeaders);
+  }
+
+  const { segments, totalSize } = normalized;
+  const contentType = inferStreamMimeType(descriptor.file_name, descriptor.mime_type);
+  const baseRespHeaders = new Headers(corsHeaders);
+  baseRespHeaders.set('Content-Type', contentType);
+  baseRespHeaders.set('Accept-Ranges', 'bytes');
+  baseRespHeaders.set('Cache-Control', 'private, no-store');
+
+  if (request.method === 'HEAD') {
+    baseRespHeaders.set('Content-Length', String(totalSize));
+    return new Response(null, { status: 200, headers: baseRespHeaders });
+  }
+
+  const rangeHeader = request.headers.get('Range');
+  const parsed = parseHttpRange(rangeHeader, totalSize);
+
+  if (parsed.kind === 'invalid' || parsed.kind === 'unsatisfiable') {
+    baseRespHeaders.set('Content-Range', `bytes */${totalSize}`);
+    return new Response(null, { status: 416, headers: baseRespHeaders });
+  }
+
+  // Non-range GET: stream sequentially across all chunks with 200 OK.
+  if (parsed.kind === 'none') {
+    if (segments.length === 1) {
+      const slice = await fetchTelegramSlice(descriptor.token, segments[0].file_id, null, null);
+      if (!slice.ok) return jsonResponse({ ok: false, error: slice.error }, slice.status || 502, corsHeaders);
+      baseRespHeaders.set('Content-Length', String(totalSize));
+      return new Response(slice.body, { status: 200, headers: baseRespHeaders });
+    }
+    let segIdx = 0;
+    let activeReader = null;
+    const fullStream = new ReadableStream({
+      async pull(controller) {
+        try {
+          while (true) {
+            if (!activeReader) {
+              if (segIdx >= segments.length) {
+                controller.close();
+                return;
+              }
+              const seg = segments[segIdx++];
+              const slice = await fetchTelegramSlice(descriptor.token, seg.file_id, null, null);
+              if (!slice.ok) throw new Error(slice.error || 'Stream interrupted');
+              activeReader = slice.body.getReader();
+            }
+            const { done, value } = await activeReader.read();
+            if (done) {
+              activeReader = null;
+              continue;
+            }
+            if (value && value.byteLength) {
+              controller.enqueue(value);
+              return;
+            }
+          }
+        } catch (err) {
+          try { await activeReader?.cancel(); } catch (e) {}
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        try { await activeReader?.cancel(); } catch (e) {}
+      },
+    });
+    baseRespHeaders.set('Content-Length', String(totalSize));
+    return new Response(fullStream, { status: 200, headers: baseRespHeaders });
+  }
+
+  // Range GET (206 Partial Content)
+  const start = parsed.start;
+  const firstIdx = findSegmentIndex(segments, start);
+  if (firstIdx < 0) {
+    baseRespHeaders.set('Content-Range', `bytes */${totalSize}`);
+    return new Response(null, { status: 416, headers: baseRespHeaders });
+  }
+
+  let end;
+  if (parsed.kind === 'open') {
+    // Keep open-ended requests inside a single chunk and <= 4 MiB so seeking & buffering stay instant.
+    end = Math.min(segments[firstIdx].end, start + STREAM_MAX_OPEN_RANGE - 1);
+  } else {
+    end = Math.min(parsed.end, start + STREAM_MAX_FINITE_RANGE - 1, totalSize - 1);
+  }
+
+  const lastIdx = findSegmentIndex(segments, end);
+  if (lastIdx < 0) {
+    baseRespHeaders.set('Content-Range', `bytes */${totalSize}`);
+    return new Response(null, { status: 416, headers: baseRespHeaders });
+  }
+
+  const contentLength = end - start + 1;
+  baseRespHeaders.set('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+  baseRespHeaders.set('Content-Length', String(contentLength));
+
+  // Fast path: entire requested range lies inside a single Telegram chunk.
+  if (firstIdx === lastIdx) {
+    const seg = segments[firstIdx];
+    const localStart = start - seg.start;
+    const localEnd = end - seg.start;
+    const isWholeChunk = localStart === 0 && localEnd === seg.size - 1;
+    const slice = await fetchTelegramSlice(
+      descriptor.token,
+      seg.file_id,
+      isWholeChunk ? null : localStart,
+      isWholeChunk ? null : localEnd
+    );
+    if (!slice.ok) {
+      return jsonResponse({ ok: false, error: slice.error }, slice.status || 502, corsHeaders);
+    }
+    return new Response(slice.body, { status: 206, headers: baseRespHeaders });
+  }
+
+  // Cross-chunk finite range (e.g., MP4 atom straddling a chunk boundary): stitch slices seamlessly.
+  const plan = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const seg = segments[i];
+    const s = Math.max(start, seg.start) - seg.start;
+    const e = Math.min(end, seg.end) - seg.start;
+    const isWhole = s === 0 && e === seg.size - 1;
+    plan.push({ file_id: seg.file_id, localStart: isWhole ? null : s, localEnd: isWhole ? null : e });
+  }
+
+  let planIdx = 0;
+  let activeReader = null;
+  const stitched = new ReadableStream({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (!activeReader) {
+            if (planIdx >= plan.length) {
+              controller.close();
+              return;
+            }
+            const step = plan[planIdx++];
+            const slice = await fetchTelegramSlice(descriptor.token, step.file_id, step.localStart, step.localEnd);
+            if (!slice.ok) throw new Error(slice.error || 'Stream segment failed');
+            activeReader = slice.body.getReader();
+          }
+          const { done, value } = await activeReader.read();
+          if (done) {
+            activeReader = null;
+            continue;
+          }
+          if (value && value.byteLength) {
+            controller.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        try { await activeReader?.cancel(); } catch (e) {}
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      try { await activeReader?.cancel(); } catch (e) {}
+    },
+  });
+
+  return new Response(stitched, { status: 206, headers: baseRespHeaders });
+}
+
+async function handleStreamCreate(request, url, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+
+  let descriptor;
+
+  if (body.share_id) {
+    const shareId = String(body.share_id).trim();
+    if (!SHARE_ID_RE.test(shareId)) {
+      return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+    }
+    const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+    if (!record || isExpired(record)) {
+      return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
+    }
+    const auth = await authorizeShareAccess(request, record, env);
+    if (!auth.allowed) {
+      return jsonResponse(auth.body, auth.status, corsHeaders);
+    }
+    let unsealed;
+    try {
+      unsealed = await unsealJson(record.sealed, env.SHARE_SECRET);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
+    }
+    descriptor = {
+      token: unsealed.token,
+      file_name: record.meta?.file_name || 'media',
+      file_size: Number(record.meta?.file_size) || 0,
+      mime_type: record.meta?.mime_type || 'application/octet-stream',
+      file_id: unsealed.file_id || '',
+      chunk_manifest: unsealed.chunk_manifest || null,
+    };
+  } else {
+    const token = extractToken(request);
+    if (!token) {
+      return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+    }
+    const fileName = String(body.file_name || 'media').trim().slice(0, 255);
+    const fileSize = Number(body.file_size) || 0;
+    const mimeType = String(body.mime_type || 'application/octet-stream').slice(0, 255);
+    const chunkCount = Math.max(0, Math.floor(Number(body.chunk_count) || 0));
+
+    if (chunkCount > 0) {
+      if (!Array.isArray(body.chunk_manifest) || body.chunk_manifest.length !== chunkCount) {
+        return jsonResponse({ ok: false, error: 'Valid chunk_manifest is required for chunked streaming' }, 400, corsHeaders);
+      }
+      const cleanManifest = body.chunk_manifest
+        .map((m, idx) => ({
+          chunk_index: Number.isFinite(Number(m?.chunk_index)) ? Number(m.chunk_index) : idx,
+          telegram_file_id: String(m?.telegram_file_id || '').trim(),
+          chunk_size: Number(m?.chunk_size) || 0,
+        }))
+        .sort((a, b) => a.chunk_index - b.chunk_index);
+      if (cleanManifest.some((m) => !m.telegram_file_id)) {
+        return jsonResponse({ ok: false, error: 'Every chunk must include telegram_file_id' }, 400, corsHeaders);
+      }
+      descriptor = {
+        token,
+        file_name: fileName,
+        file_size: fileSize,
+        mime_type: mimeType,
+        file_id: '',
+        chunk_manifest: cleanManifest,
+      };
+    } else {
+      const fileId = String(body.file_id || '').trim();
+      if (!fileId) {
+        return jsonResponse({ ok: false, error: 'file_id is required' }, 400, corsHeaders);
+      }
+      descriptor = {
+        token,
+        file_name: fileName,
+        file_size: fileSize,
+        mime_type: mimeType,
+        file_id: fileId,
+        chunk_manifest: null,
+      };
+    }
+  }
+
+  const streamId = randomShareId(28);
+  const sealed = await sealJson(descriptor, env.SHARE_SECRET);
+  await env.SHARES_KV.put(
+    `stream:${streamId}`,
+    JSON.stringify({ v: 1, sealed, created_at: new Date().toISOString() }),
+    { expirationTtl: STREAM_KV_TTL_SECONDS }
+  );
+  if (streamCache.size > 100) streamCache.clear();
+  streamCache.set(streamId, { value: descriptor, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+
+  return jsonResponse(
+    {
+      ok: true,
+      stream_id: streamId,
+      stream_url: `${url.origin}/stream/${streamId}`,
+      expires_in_seconds: STREAM_KV_TTL_SECONDS,
+    },
+    201,
+    corsHeaders
+  );
+}
+
+async function handleStreamServe(request, streamId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (!STREAM_ID_RE.test(streamId)) {
+    return jsonResponse({ ok: false, error: 'Invalid stream ID' }, 400, corsHeaders);
+  }
+
+  let descriptor = null;
+  const cached = streamCache.get(streamId);
+  if (cached && Date.now() < cached.expiresAt) {
+    descriptor = cached.value;
+  } else {
+    const rec = await kvReadJson(env.SHARES_KV, `stream:${streamId}`, null);
+    if (!rec || !rec.sealed) {
+      return jsonResponse({ ok: false, error: 'Stream session expired. Close and reopen the video.' }, 404, corsHeaders);
+    }
+    try {
+      descriptor = await unsealJson(rec.sealed, env.SHARE_SECRET);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'Could not unlock stream session.' }, 500, corsHeaders);
+    }
+    if (streamCache.size > 100) streamCache.clear();
+    streamCache.set(streamId, { value: descriptor, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+  }
+
+  return serveMultiChunkMediaStream(request, descriptor, corsHeaders);
+}
+
+async function handleShareStream(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
+  }
+
+  const auth = await authorizeShareAccess(request, record, env);
+  if (!auth.allowed) {
+    return jsonResponse(auth.body, auth.status, corsHeaders);
+  }
+
+  let unsealed;
+  try {
+    unsealed = await unsealJson(record.sealed, env.SHARE_SECRET);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
+  }
+
+  const descriptor = {
+    token: unsealed.token,
+    file_name: record.meta?.file_name || 'media',
+    file_size: Number(record.meta?.file_size) || 0,
+    mime_type: record.meta?.mime_type || 'application/octet-stream',
+    file_id: unsealed.file_id || '',
+    chunk_manifest: unsealed.chunk_manifest || null,
+  };
+  return serveMultiChunkMediaStream(request, descriptor, corsHeaders);
 }
 
 async function handleShareFile(request, shareId, url, env, corsHeaders) {
@@ -869,13 +1451,20 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
   }
 
   const encodedPath = String(resolved.filePath).split('/').map(encodeURIComponent).join('/');
+  const upstreamHeaders = new Headers();
+  const range = request.headers.get('Range');
+  if (range) upstreamHeaders.set('Range', range);
+
   let upstream;
   try {
-    upstream = await fetch(`https://api.telegram.org/file/bot${unsealed.token}/${encodedPath}`, { method: 'GET' });
+    upstream = await fetch(`https://api.telegram.org/file/bot${unsealed.token}/${encodedPath}`, {
+      method: 'GET',
+      headers: upstreamHeaders,
+    });
   } catch (err) {
     return jsonResponse({ ok: false, error: 'Could not download shared file from Telegram.' }, 502, corsHeaders);
   }
-  if (!upstream.ok) {
+  if (!upstream.ok && upstream.status !== 206) {
     return jsonResponse(
       { ok: false, error: 'Telegram could not serve this shared file.' },
       upstream.status === 404 ? 404 : 502,
@@ -885,8 +1474,10 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
 
   const respHeaders = new Headers(corsHeaders);
   respHeaders.set('Content-Type', record.meta?.mime_type || upstream.headers.get('Content-Type') || 'application/octet-stream');
-  const contentLength = upstream.headers.get('Content-Length');
-  if (contentLength) respHeaders.set('Content-Length', contentLength);
+  for (const h of ['Content-Length', 'Content-Range', 'Accept-Ranges']) {
+    const v = upstream.headers.get(h);
+    if (v) respHeaders.set(h, v);
+  }
   respHeaders.set('Cache-Control', 'no-store');
 
   return new Response(upstream.body, {
@@ -1215,6 +1806,18 @@ export default {
       return handleVerifyMe(request, env, cors.headers);
     }
 
+    if (path === '/stream/create') {
+      return handleStreamCreate(request, url, env, cors.headers);
+    }
+    if (path.startsWith('/stream/')) {
+      const rest = path.slice('/stream/'.length).split('/');
+      const streamId = rest[0];
+      if (!streamId || rest.length > 2) {
+        return jsonResponse({ ok: false, error: 'Invalid stream path' }, 400, cors.headers);
+      }
+      return handleStreamServe(request, streamId, env, cors.headers);
+    }
+
     if (path === '/share/create') {
       return handleShareCreate(request, env, cors.headers);
     }
@@ -1233,6 +1836,9 @@ export default {
       }
       if (rest.length === 2 && rest[1] === 'file') {
         return handleShareFile(request, shareId, url, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'stream') {
+        return handleShareStream(request, shareId, env, cors.headers);
       }
       return jsonResponse({ ok: false, error: 'Not found' }, 404, cors.headers);
     }

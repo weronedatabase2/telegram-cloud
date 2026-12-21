@@ -20,7 +20,7 @@
   };
 
   const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif', 'ico', 'jfif']);
-  const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
+  const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv', 'mkv']);
   const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'weba']);
   const MD_EXTS = new Set(['md', 'markdown', 'mdx']);
   const CSV_EXTS = new Set(['csv', 'tsv']);
@@ -422,7 +422,7 @@
       vid.src = url;
       container.appendChild(vid);
       vid.play().catch(() => {});
-      cleanups.push(() => { vid.pause(); vid.removeAttribute('src'); });
+      cleanups.push(() => { vid.pause(); vid.removeAttribute('src'); vid.load(); });
       return { cleanup: () => cleanups.forEach((fn) => fn()) };
     }
 
@@ -787,10 +787,109 @@
     return { cleanup: () => cleanups.forEach((fn) => fn()) };
   }
 
+  /* ---------------- Streaming Media Renderer (HTTP 206 Byte-Range) ---------------- */
+  function renderStream(file, streamUrl, container, toolbarEl, { onDownload = null } = {}) {
+    const cleanups = [];
+    const kind = detectKind(file);
+    container.innerHTML = '';
+    if (toolbarEl) {
+      toolbarEl.innerHTML = `<span class="hidden items-center gap-1.5 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-medium text-white/90 sm:inline-flex"><span class="size-1.5 rounded-full bg-[#81c995]"></span>Streaming · ${esc(formatSize(file?.file_size))}</span>`;
+    }
+
+    if (kind === 'video') {
+      const stage = document.createElement('div');
+      stage.className = 'relative flex min-h-[16rem] w-full items-center justify-center bg-black';
+
+      const vid = document.createElement('video');
+      vid.controls = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      vid.className = 'max-h-[76dvh] w-full bg-black';
+      vid.src = streamUrl;
+
+      const spinner = document.createElement('div');
+      spinner.className = 'pointer-events-none absolute inset-0 grid place-items-center bg-black/35 transition-opacity';
+      spinner.innerHTML = '<div class="flex items-center gap-2.5 rounded-full bg-black/75 px-4 py-2 text-xs text-white/90 backdrop-blur"><span class="size-4 animate-spin rounded-full border-2 border-white/25 border-t-white"></span><span>Buffering…</span></div>';
+
+      const showSpinner = () => { spinner.hidden = false; };
+      const hideSpinner = () => { spinner.hidden = true; };
+
+      vid.addEventListener('loadstart', showSpinner);
+      vid.addEventListener('waiting', showSpinner);
+      vid.addEventListener('seeking', showSpinner);
+      vid.addEventListener('canplay', hideSpinner);
+      vid.addEventListener('playing', hideSpinner);
+      vid.addEventListener('seeked', hideSpinner);
+      vid.addEventListener('loadeddata', hideSpinner);
+
+      vid.addEventListener('error', () => {
+        hideSpinner();
+        const code = vid.error?.code;
+        const msg = code === 4 || code === 3
+          ? 'Your browser cannot decode this video format or codec (e.g. HEVC/AC3/MKV).'
+          : 'Could not stream this video right now.';
+        stage.innerHTML = `
+          <div class="flex max-w-md flex-col items-center gap-3 p-8 text-center text-white">
+            <p class="text-sm font-medium">${esc(msg)}</p>
+            <p class="text-xs text-white/65">Download it directly to disk to play in VLC or your system media player.</p>
+            ${onDownload ? '<button type="button" data-stream-dl class="mt-2 h-10 rounded-full bg-[#a8c7fa] px-5 text-sm font-medium text-[#041e49]">Download video</button>' : ''}
+          </div>
+        `;
+        stage.querySelector('[data-stream-dl]')?.addEventListener('click', () => onDownload?.());
+      });
+
+      stage.append(vid, spinner);
+      container.appendChild(stage);
+      vid.play().catch(() => {});
+
+      cleanups.push(() => {
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch (e) {}
+      });
+      return { cleanup: () => cleanups.forEach((fn) => fn()) };
+    }
+
+    if (kind === 'audio') {
+      const card = document.createElement('div');
+      card.className = 'flex h-full w-full flex-col items-center justify-center gap-5 bg-[#18191b] p-8 text-center text-white';
+      card.innerHTML = `
+        <span class="grid size-20 place-items-center rounded-3xl bg-[#9334e6]/25 text-[#d7aefb]">
+          <svg class="size-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        </span>
+        <div class="max-w-md">
+          <p class="truncate text-lg font-medium">${esc(file.file_name)}</p>
+          <p class="mt-1 text-xs text-white/65">${esc(formatSize(file.file_size))}</p>
+        </div>
+      `;
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.className = 'w-full max-w-md';
+      audio.src = streamUrl;
+      card.appendChild(audio);
+      container.appendChild(card);
+      audio.play().catch(() => {});
+      cleanups.push(() => {
+        try {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+        } catch (e) {}
+      });
+      return { cleanup: () => cleanups.forEach((fn) => fn()) };
+    }
+
+    return { cleanup: () => {} };
+  }
+
   window.TGViewer = {
     detectKind,
     isPreviewable,
     render,
+    renderStream,
     renderMarkdown,
     parseDelimited,
   };

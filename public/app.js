@@ -1164,18 +1164,79 @@ async function loadData({ forceRemote = false } = {}) {
   renderAll();
 }
 
-async function deleteTelegramMessages(file) {
-  const chatId = file.chat_id || state.storageChatId;
+const DELETE_BATCH_SIZE = 100; // Telegram Bot API deleteMessages max per call
+const DELETE_BATCH_CONCURRENCY = 3;
+
+async function deleteTelegramMessageIds(chatId, rawIds) {
   if (!chatId) return;
-  if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
-    for (const m of [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))) {
-      if (m.telegram_message_id) {
-        await tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: m.telegram_message_id }, maxAttempts: 2 }).catch(() => {});
-      }
-    }
-  } else if (file.message_id) {
-    await tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: file.message_id }, maxAttempts: 2 }).catch(() => {});
+  const uniqueIds = [...new Set(
+    (rawIds || [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0)
+  )];
+  if (!uniqueIds.length) return;
+
+  const batches = [];
+  for (let i = 0; i < uniqueIds.length; i += DELETE_BATCH_SIZE) {
+    batches.push(uniqueIds.slice(i, i + DELETE_BATCH_SIZE));
   }
+
+  const deleteBatch = async (ids) => {
+    if (ids.length === 1) {
+      await tgCall('deleteMessage', {
+        jsonBody: { chat_id: chatId, message_id: ids[0] },
+        maxAttempts: 2,
+      }).catch(() => {});
+      return;
+    }
+    const res = await tgCall('deleteMessages', {
+      jsonBody: { chat_id: chatId, message_ids: ids },
+      maxAttempts: 2,
+    }).catch(() => ({ ok: false }));
+    if (res && res.ok) return;
+
+    // Fallback if deleteMessages fails on an older client/chat: parallel single deletes (concurrency 6).
+    let pos = 0;
+    const worker = async () => {
+      while (pos < ids.length) {
+        const msgId = ids[pos++];
+        await tgCall('deleteMessage', {
+          jsonBody: { chat_id: chatId, message_id: msgId },
+          maxAttempts: 1,
+        }).catch(() => {});
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
+  };
+
+  let batchPos = 0;
+  const runBatchWorker = async () => {
+    while (batchPos < batches.length) {
+      const batch = batches[batchPos++];
+      await deleteBatch(batch);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DELETE_BATCH_CONCURRENCY, batches.length) }, () => runBatchWorker()));
+}
+
+async function deleteTelegramMessages(fileOrFiles) {
+  const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
+  const byChat = new Map();
+  for (const file of files) {
+    if (!file) continue;
+    const chatId = String(file.chat_id || state.storageChatId || '').trim();
+    if (!chatId) continue;
+    if (!byChat.has(chatId)) byChat.set(chatId, []);
+    const bucket = byChat.get(chatId);
+    if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
+      for (const m of file.chunk_manifest) {
+        if (m?.telegram_message_id) bucket.push(m.telegram_message_id);
+      }
+    } else if (file.message_id) {
+      bucket.push(file.message_id);
+    }
+  }
+  await Promise.all([...byChat.entries()].map(([chatId, ids]) => deleteTelegramMessageIds(chatId, ids)));
 }
 
 async function backendCreateFolder(path) {
@@ -1259,8 +1320,11 @@ async function backendDeleteFile(id) {
   const idx = state.files.findIndex((f) => f.id === id);
   if (idx < 0) return { ok: false, error: 'File not found.' };
   const [file] = state.files.splice(idx, 1);
-  await deleteTelegramMessages(file);
-  await syncIndexBestEffort();
+  // Batch-delete up to 100 Telegram chunk messages per call in parallel with syncing the Drive index.
+  await Promise.all([
+    deleteTelegramMessages(file),
+    syncIndexBestEffort(),
+  ]);
   return { ok: true };
 }
 
@@ -1268,12 +1332,48 @@ async function backendDeleteFolder(path) {
   const p = cleanPath(path);
   if (!p) return { ok: false, error: 'Invalid folder path.' };
   const filesUnder = state.files.filter((f) => f.folder_path && isUnder(f.folder_path, p));
-  for (const f of filesUnder) await deleteTelegramMessages(f);
   const removedIds = new Set(filesUnder.map((f) => f.id));
   state.files = state.files.filter((f) => !removedIds.has(f.id));
   setFolderRecords(state.folderRecords.filter((f) => !isUnder(f.path, p)));
-  await syncIndexBestEffort();
+  await Promise.all([
+    deleteTelegramMessages(filesUnder),
+    syncIndexBestEffort(),
+  ]);
   return { ok: true };
+}
+
+async function createDriveStreamUrl(file) {
+  const res = await workerJson('/stream/create', {
+    method: 'POST',
+    jsonBody: {
+      file_name: file.file_name,
+      file_size: Number(file.file_size) || 0,
+      mime_type: file.mime_type || 'application/octet-stream',
+      file_id: file.file_id || '',
+      chunk_count: Array.isArray(file.chunk_manifest) ? file.chunk_manifest.length : (Number(file.chunk_count) || 0),
+      chunk_manifest: Array.isArray(file.chunk_manifest) && file.chunk_manifest.length ? file.chunk_manifest : null,
+    },
+  });
+  if (!res.ok || !res.stream_url) {
+    throw new Error(res.error || 'Could not start media stream.');
+  }
+  const safeName = encodeURIComponent(file.file_name || 'media');
+  return `${res.stream_url}/${safeName}`;
+}
+
+async function createShareStreamUrl(share) {
+  if (share.access === 'anyone') {
+    return `${WORKER_URL}/share/${encodeURIComponent(share.id)}/stream`;
+  }
+  const res = await workerJson('/stream/create', {
+    method: 'POST',
+    jsonBody: { share_id: share.id },
+  });
+  if (!res.ok || !res.stream_url) {
+    throw new Error(res.error || 'Could not start shared media stream.');
+  }
+  const safeName = encodeURIComponent(share.meta?.file_name || 'media');
+  return `${res.stream_url}/${safeName}`;
 }
 
 function driveChunkUrls(file) {
@@ -1456,6 +1556,7 @@ els.btnSharePreview.addEventListener('click', () => {
   const share = state.activeShare;
   openPreview(share.meta, {
     blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
+    streamUrlFetcher: () => createShareStreamUrl(share),
     onDownload: () => downloadSharedFile(share),
   });
 });
@@ -1882,6 +1983,7 @@ els.sharedList.addEventListener('click', async (e) => {
     if (isPreviewable(share.meta || {})) {
       openPreview(share.meta, {
         blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
+        streamUrlFetcher: () => createShareStreamUrl(share),
         onDownload: () => downloadSharedFile(share),
       });
     } else {
@@ -2053,10 +2155,13 @@ let previewCleanup = null;
 let previewAbort = null;
 let previewDownloadAction = null;
 
-async function openPreview(file, { blobFetcher = null, onDownload = null } = {}) {
-  // Large-file RAM safeguard: offer streaming download directly to disk instead of loading >300 MB into browser preview memory.
+async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, onDownload = null } = {}) {
   const dlAction = onDownload || (() => downloadFile(file));
-  if ((Number(file?.file_size) || 0) > PREVIEW_SOFT_MAX_BYTES) {
+  const kind = window.TGViewer?.detectKind?.(file);
+  const canStreamMedia = (kind === 'video' || kind === 'audio') && Boolean(window.TGViewer?.renderStream);
+
+  // Non-streaming huge files (>300 MB) still download directly to disk to protect browser RAM.
+  if (!canStreamMedia && (Number(file?.file_size) || 0) > PREVIEW_SOFT_MAX_BYTES) {
     toast(`“${file.file_name}” (${formatSize(file.file_size)}) is very large for in-browser preview — starting direct download instead.`, 6000);
     dlAction();
     return;
@@ -2074,12 +2179,40 @@ async function openPreview(file, { blobFetcher = null, onDownload = null } = {})
   els.previewBody.innerHTML = '';
   els.previewBody.hidden = true;
   els.previewLoading.hidden = false;
-  els.previewLoadingText.textContent = 'Loading preview…';
+  els.previewLoadingText.textContent = canStreamMedia ? 'Starting stream…' : 'Loading preview…';
   els.previewModal.hidden = false;
   document.body.style.overflow = 'hidden';
   els.btnPreviewClose.focus({ preventScroll: true });
 
   try {
+    // Stream video & audio of any size directly via Worker HTTP 206 byte-range endpoint (instant start, seekable, low RAM).
+    if (canStreamMedia) {
+      try {
+        const streamUrl = streamUrlFetcher
+          ? await streamUrlFetcher()
+          : await createDriveStreamUrl(file);
+        if (mySession !== previewSessionId || els.previewModal.hidden) return;
+        const handle = window.TGViewer.renderStream(file, streamUrl, els.previewBody, els.previewToolbar, {
+          onDownload: dlAction,
+        });
+        if (mySession !== previewSessionId || els.previewModal.hidden) {
+          handle?.cleanup?.();
+          return;
+        }
+        previewCleanup = handle?.cleanup || null;
+        els.previewLoading.hidden = true;
+        els.previewBody.hidden = false;
+        return;
+      } catch (streamErr) {
+        if (mySession !== previewSessionId || els.previewModal.hidden) return;
+        // If streaming fails on a huge video, don't crash RAM — report error clearly.
+        if ((Number(file?.file_size) || 0) > PREVIEW_SOFT_MAX_BYTES) {
+          throw streamErr;
+        }
+        // Smaller video/audio: fall back seamlessly to buffered blob preview.
+      }
+    }
+
     const onProgress = (p) => {
       if (mySession !== previewSessionId || !p) return;
       const parts = [`${p.pct ?? 0}%`];
@@ -2521,8 +2654,8 @@ async function uploadOne(file, folderPath) {
       fileName,
       folderPath: cleanFolder,
       controller: row.controller,
-      onDeleteMessage: (msgId) => {
-        tgCall('deleteMessage', { jsonBody: { chat_id: chatId, message_id: msgId }, maxAttempts: 1 }).catch(() => {});
+      onDeleteMessages: (msgIds) => {
+        deleteTelegramMessageIds(chatId, msgIds).catch(() => {});
       },
     });
     if (cleanFolder) ensureFolderLocal(cleanFolder);
