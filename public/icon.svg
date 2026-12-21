@@ -1,17 +1,149 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0088cc"/>
-      <stop offset="100%" stop-color="#0066a3"/>
+    <!-- Deep obsidian-indigo squircle backdrop -->
+    <linearGradient id="bg" x1="12%" y1="6%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="52%" stop-color="#090f1e"/>
+      <stop offset="100%" stop-color="#04070f"/>
     </linearGradient>
-    <filter id="s" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-opacity="0.25"/>
+
+    <!-- Ambient futuristic cyan-indigo aura -->
+    <radialGradient id="aura1" cx="54%" cy="44%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42"/>
+      <stop offset="45%" stop-color="#3b82f6" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aura2" cx="28%" cy="72%" r="42%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Frosted iridescent rim highlight -->
+    <linearGradient id="rim" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.65"/>
+      <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#a5b4fc" stop-opacity="0.42"/>
+    </linearGradient>
+
+    <!-- Orbital ring stroke -->
+    <linearGradient id="orbit" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- Sculpted crystal cloud fill -->
+    <linearGradient id="cloudBody" x1="18%" y1="12%" x2="84%" y2="92%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="48%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+
+    <!-- Top glass sheen on cloud -->
+    <linearGradient id="cloudSheen" x1="30%" y1="0%" x2="55%" y2="85%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#bae6fd" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Cloud glass edge -->
+    <linearGradient id="cloudEdge" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#c7d2fe" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Origami paper plane facets -->
+    <linearGradient id="planeTop" x1="10%" y1="10%" x2="95%" y2="80%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient>
+    <linearGradient id="planeMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="100%" stop-color="#7dd3fc"/>
+    </linearGradient>
+    <linearGradient id="planeFold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+
+    <!-- Subtle luminous trail -->
+    <linearGradient id="trail" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="60%" stop-color="#7dd3fc" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.9"/>
+    </linearGradient>
+
+    <!-- Soft glow & depth filters -->
+    <filter id="cloudGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="24" result="blur"/>
+      <feFlood flood-color="#38bdf8" flood-opacity="0.38" result="color"/>
+      <feComposite in="color" in2="blur" operator="in" result="glow"/>
+      <feDropShadow dx="0" dy="22" stdDeviation="22" flood-color="#020617" flood-opacity="0.65" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="glow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="planeShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#03122f" flood-opacity="0.48"/>
     </filter>
   </defs>
-  <rect width="1024" height="1024" rx="220" fill="#222"/>
-  <circle cx="300" cy="340" r="230" fill="url(#g)" filter="url(#s)"/>
-  <circle cx="724" cy="300" r="180" fill="url(#g)" filter="url(#s)" opacity="0.9"/>
-  <circle cx="620" cy="700" r="260" fill="url(#g)" filter="url(#s)" opacity="0.95"/>
-  <path d="M340 620c-30 0-58-12-78-34-20-22-31-53-31-84 0-46 38-84 84-84 31 0 60 17 74 44l14 26c4 8 13 12 21 12h12c35 0 63-28 63-63 0-26-15-48-37-58l-22-10c-6-2-13-3-20-3-11 0-22 4-30 11l-76 70c-14 13-33 13-47 0l-76-70c-8-7-19-11-30-11-7 0-14 1-20 3l-22 10c-22 10-37 32-37 58 0 35 28 63 63 63h12c8 0 17-4 21-12l14-26c14-27 43-44 74-44 46 0 84 38 84 84 0 31-11 62-31 84-20 22-48 34-78 34" fill="#fff"/>
-  <path d="M460 420c-2 0-4-1-6-2l-90-60c-6-4-7-12-4-18s7-13 13-13h4c2 0 4 1 6 2l90 60c6 4 7 12 4 18-2 3-7 3-13 3" fill="#0066a3"/>
+
+  <!-- Maskable full-bleed dark squircle -->
+  <rect width="1024" height="1024" rx="236" fill="url(#bg)"/>
+  <rect width="1024" height="1024" rx="236" fill="url(#aura1)"/>
+  <rect width="1024" height="1024" rx="236" fill="url(#aura2)"/>
+
+  <!-- Inner glass rim -->
+  <rect x="14" y="14" width="996" height="996" rx="224" fill="none" stroke="url(#rim)" stroke-width="5"/>
+
+  <!-- Subtle futuristic orbital rings & node dots -->
+  <circle cx="512" cy="512" r="376" fill="none" stroke="url(#orbit)" stroke-width="2.5" opacity="0.7"/>
+  <circle cx="512" cy="512" r="306" fill="none" stroke="url(#orbit)" stroke-width="1.8" stroke-dasharray="18 14" opacity="0.42"/>
+  <circle cx="778" cy="246" r="8" fill="#7dd3fc" opacity="0.85"/>
+  <circle cx="246" cy="778" r="6" fill="#a5b4fc" opacity="0.65"/>
+
+  <!-- Sculpted crystal cloud (centered inside safe zone) -->
+  <g filter="url(#cloudGlow)">
+    <path d="M 326 686
+             H 696
+             C 782 686, 846 626, 846 544
+             C 846 470, 792 410, 720 400
+             C 702 296, 612 222, 504 222
+             C 394 222, 304 300, 290 406
+             C 220 420, 174 478, 174 548
+             C 174 626, 238 686, 326 686 Z"
+          fill="url(#cloudBody)"
+          stroke="url(#cloudEdge)"
+          stroke-width="6"
+          stroke-linejoin="round"/>
+    <!-- Crystal top glass reflection -->
+    <path d="M 332 674
+             H 690
+             C 768 674, 830 620, 830 546
+             C 830 478, 780 424, 710 414
+             C 694 312, 608 238, 504 238
+             C 400 238, 314 312, 302 416
+             C 236 428, 190 482, 190 548
+             C 190 618, 248 674, 332 674 Z"
+          fill="url(#cloudSheen)"/>
+  </g>
+
+  <!-- Subtle glowing arc trail behind the glider -->
+  <path d="M 278 606 Q 368 572, 434 522"
+        fill="none" stroke="url(#trail)" stroke-width="9" stroke-linecap="round" opacity="0.85"/>
+
+  <!-- Sleek Futuristic Telegram Paper Plane gliding across the crystal cloud -->
+  <g filter="url(#planeShadow)">
+    <!-- Upper bright wing -->
+    <path d="M 324 510 L 708 358 L 484 554 Z" fill="url(#planeTop)"/>
+    <!-- Lower right wing -->
+    <path d="M 708 358 L 626 636 L 484 554 Z" fill="url(#planeMid)"/>
+    <!-- Precision inner crease / shadow fold -->
+    <path d="M 484 554 L 468 634 L 546 588 Z" fill="url(#planeFold)"/>
+    <!-- Specular ridge edge -->
+    <path d="M 324 510 L 708 358 L 484 554" fill="none" stroke="#ffffff" stroke-width="3" stroke-linejoin="round" opacity="0.85"/>
+  </g>
 </svg>

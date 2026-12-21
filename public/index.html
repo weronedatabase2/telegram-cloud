@@ -18,8 +18,9 @@
     } catch (e) {}
   </script>
   <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" href="./icon.svg" />
-  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <title>My Drive — Telegram Cloud</title>
   <script src="./tailwind.js"></script>
   <style type="text/tailwindcss">
@@ -35,9 +36,7 @@
     <section class="w-full max-w-lg rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="share-view-title">
       <div class="mb-6 flex items-center justify-between gap-3">
         <div class="flex items-center gap-3">
-          <span class="grid size-11 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
-            <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
-          </span>
+          <img src="./icon.svg" alt="" class="size-11 shrink-0 rounded-2xl shadow-sm" aria-hidden="true" />
           <div>
             <h1 id="share-view-title" class="text-xl font-medium tracking-tight">Shared file</h1>
             <p class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Telegram Cloud</p>
@@ -80,9 +79,7 @@
     <div class="grid w-full max-w-5xl grid-cols-1 items-center gap-6 lg:grid-cols-[minmax(0,25rem)_minmax(0,1fr)] lg:gap-8">
       <section class="w-full rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="setup-title">
         <div class="mb-6 flex items-center gap-3">
-          <span class="grid size-12 place-items-center rounded-2xl bg-[#0b57d0] text-white" aria-hidden="true">
-            <svg class="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 18h10a4 4 0 0 0 .7-7.9A6 6 0 0 0 6.2 8.7 4.5 4.5 0 0 0 7 18Z"/></svg>
-          </span>
+          <img src="./icon.svg" alt="" class="size-12 shrink-0 rounded-2xl shadow-sm" aria-hidden="true" />
           <div>
             <h1 id="setup-title" class="text-2xl font-medium tracking-tight">My Drive</h1>
             <p class="text-sm text-[#5f6368] dark:text-[#9aa0a6]">Your files in Telegram</p>
@@ -201,7 +198,7 @@
       <header class="sticky top-0 z-30 flex h-16 items-center gap-2 bg-[#f8fafd]/95 px-3 backdrop-blur sm:gap-3 sm:px-5 dark:bg-[#131314]/95">
         <button id="btn-open-sidebar" type="button" class="icon-btn md:hidden" aria-label="Open menu"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
         <div class="hidden items-center gap-2.5 pr-1 lg:flex" aria-hidden="true">
-          <svg class="size-9" viewBox="0 0 48 48"><path fill="#34a853" d="M17.5 4h13L42 24.5 34.5 38H13.5L6 24.5Z"/><path fill="#fbbc04" d="m17.5 4-11.5 20L13.5 38l8.5-15.5Z" opacity=".92"/><path fill="#4285f4" d="M30.5 4h-13L22 22.5 13.5 38H34.5l7.5-13.5Z" opacity=".9"/></svg>
+          <img src="./icon.svg" alt="" class="size-9 shrink-0 rounded-xl shadow-sm" />
           <span class="text-[22px] font-normal tracking-tight">Drive</span>
         </div>
         <label class="mx-auto flex h-12 min-w-0 flex-1 max-w-2xl items-center gap-3 rounded-full bg-[#edf2fc] px-4 transition focus-within:bg-white focus-within:shadow-md dark:bg-[#303134] dark:focus-within:bg-[#303134]">
