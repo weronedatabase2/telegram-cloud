@@ -1,5 +1,5 @@
 /* Telegram Cloud Storage - Service Worker */
-const CACHE_NAME = 'telegram-cloud-v19';
+const CACHE_NAME = 'telegram-cloud-v20';
 const ASSETS = [
   './',
   './style.css',
@@ -9,7 +9,7 @@ const ASSETS = [
   './viewer.js',
   './app.js',
   './manifest.json',
-  './icon.svg',
+  './favicon.png',
   './icon-192.png',
   './botfather-tutorial-poster.png',
 ];
