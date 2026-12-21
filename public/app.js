@@ -177,7 +177,7 @@ const API_BASE = (() => {
 const IS_GAS = !!API_BASE;
 const IS_STATIC_HOST = !IS_GAS && (location.protocol === 'file:' || /\.github\.io$/i.test(location.hostname));
 const STATIC_CONFIG_HINT = 'This frontend is hosted statically. Set apiBase in public/config.js to your Google Apps Script Web App URL (ending in /exec), then reload.';
-const CHUNK_SIZE = 4 * 1024 * 1024;
+const CHUNK_SIZE = 1024 * 1024; // 1 MiB per chunk; smaller requests reduce backend POST size errors
 
 function saveSession() {
   try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ token: state.token, bot: state.bot, storageChatId: state.storageChatId, storageChatTitle: state.storageChatTitle })); } catch (e) {}
@@ -215,7 +215,14 @@ async function gasCall(action, params = {}, tokenOverride = null) {
     const json = JSON.parse(text);
     if (json && typeof json === 'object') return json;
   } catch (e) {}
-  return { ok: false, error: 'Unexpected response from the backend. Make sure the Apps Script web app is deployed with access set to "Anyone".' };
+  // Apps Script occasionally returns an HTML error page (transient Google-side
+  // issues, quota hiccups, or script timeouts). Surface it as a retryable
+  // failure so upload loops can retry instead of aborting the whole upload.
+  return {
+    ok: false,
+    retryable: true,
+    error: 'Unexpected response from the backend (non-JSON response). Please try again.',
+  };
 }
 
 async function backendValidate(token) {

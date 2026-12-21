@@ -35,9 +35,11 @@
  */
 
 var TELEGRAM_API_BASE = 'https://api.telegram.org/bot{token}/{method}';
-var CHUNK_SIZE = 4 * 1024 * 1024;             // 4 MiB per chunk request (no total file-size cap)
-var TG_MAX_RETRIES = 4;                       // automatic retries on Telegram 429s
-var TG_MAX_RETRY_WAIT_MS = 30000;             // cap per-retry sleep
+var CHUNK_SIZE = 1024 * 1024;              // 1 MiB per chunk request (no total file-size cap)
+var TG_MAX_RETRIES = 3;                       // automatic retries on Telegram 429s
+var TG_MAX_RETRY_WAIT_MS = 20000;             // cap per-retry sleep
+var TG_FETCH_TIMEOUT_SECONDS = 60;            // keep one request well below the 6-minute execution limit
+var TG_EXECUTION_BUDGET_MS = 240000;          // stop retrying before Apps Script kills the execution
 var SPREADSHEET_PROP = 'SPREADSHEET_ID';
 var UPLOAD_CACHE_TTL = 21600;           // 6 hours (CacheService maximum)
 var DONE_CACHE_TTL = 600;               // remember completed uploads for retries
@@ -248,17 +250,29 @@ function parseTgResponse_(resp, token) {
   try { payload = JSON.parse(resp.getContentText()); } catch (err) {}
   var code = resp.getResponseCode();
   if (code < 400 && payload && payload.ok) return payload;
+  var retryAfter = 0;
+  if (payload && payload.parameters) {
+    retryAfter = Number(payload.parameters.retry_after) || 0;
+  }
   return {
     ok: false,
-    error: friendlyTelegramError_(code, payload ? payload.description : null, token)
+    error: friendlyTelegramError_(code, payload ? payload.description : null, token),
+    retry_after: retryAfter
   };
 }
 
 function tgFetchWithRetry_(url, options, token) {
+  var startedAt = Date.now();
+  var requestOptions = {};
+  Object.keys(options || {}).forEach(function (k) { requestOptions[k] = options[k]; });
+  // UrlFetchApp's default timeout is 6 minutes, which can consume the whole
+  // Apps Script execution budget and return an HTML error page. Keep each
+  // individual Telegram request short so failures become normal JSON errors.
+  requestOptions.timeoutSeconds = TG_FETCH_TIMEOUT_SECONDS;
   for (var attempt = 0; attempt <= TG_MAX_RETRIES; attempt++) {
     var resp;
     try {
-      resp = UrlFetchApp.fetch(url, options);
+      resp = UrlFetchApp.fetch(url, requestOptions);
     } catch (err) {
       return { resp: null, error: friendlyTelegramError_(0, null, token) };
     }
@@ -272,6 +286,10 @@ function tgFetchWithRetry_(url, options, token) {
       retryAfter = Number(parsed && parsed.parameters && parsed.parameters.retry_after) || 1;
     } catch (err) {}
     var waitMs = Math.min(Math.max(retryAfter, 1) * 1000, TG_MAX_RETRY_WAIT_MS);
+    if (Date.now() - startedAt + waitMs > TG_EXECUTION_BUDGET_MS) {
+      // Return the 429 response instead of risking a 6-minute timeout.
+      return { resp: resp, error: null };
+    }
     try { Utilities.sleep(waitMs); } catch (sleepErr) {}
   }
   return { resp: null, error: friendlyTelegramError_(429, null, token) };
@@ -312,7 +330,11 @@ function fetchTelegramFile_(token, tgFileId) {
   var url = 'https://api.telegram.org/file/bot' + token + '/' + filePath;
   var resp;
   try {
-    resp = UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
+    resp = UrlFetchApp.fetch(url, {
+      method: 'get',
+      muteHttpExceptions: true,
+      timeoutSeconds: TG_FETCH_TIMEOUT_SECONDS
+    });
   } catch (err) {
     return { ok: false, error: friendlyTelegramError_(0, null, token) };
   }
@@ -1320,6 +1342,18 @@ function findFileByUploadId_(h, uploadId) {
   return null;
 }
 
+function findChunkRow_(h, fileId, idx) {
+  var t = readTable_('chunks');
+  for (var i = 0; i < t.rows.length; i++) {
+    var r = t.rows[i];
+    if (String(r.bot_token_hash) === h && String(r.file_id) === String(fileId) &&
+        Number(r.chunk_index) === Number(idx)) {
+      return r;
+    }
+  }
+  return null;
+}
+
 function handleFilesUpload_(body) {
   var auth = requireToken_(body);
   if (auth.error) return { ok: false, error: auth.error };
@@ -1455,49 +1489,57 @@ function handleFilesUpload_(body) {
     }
     if (idx < chunkCount - 1) return { ok: true, done: false, chunk_index: idx };
   } else {
-    // New chunk: upload it to Telegram and persist its manifest row.
-    var bytes;
-    try {
-      bytes = Utilities.base64Decode(body.data);
-    } catch (err) {
-      return { ok: false, error: 'invalid base64 chunk data' };
+    // New chunk: upload it to Telegram and persist its manifest row. If a
+    // previous attempt stored the chunk but died before advancing next_index,
+    // reuse the stored row instead of sending a duplicate document.
+    if (!findChunkRow_(h, fileId, idx)) {
+      var bytes;
+      try {
+        bytes = Utilities.base64Decode(body.data);
+      } catch (err) {
+        return { ok: false, error: 'invalid base64 chunk data' };
+      }
+      var expectedLen = idx < chunkCount - 1
+        ? CHUNK_SIZE
+        : fileSize - idx * CHUNK_SIZE;
+      if (bytes.length !== expectedLen) {
+        return {
+          ok: false,
+          error: 'chunk size mismatch (expected ' + expectedLen + ' bytes, got ' + bytes.length + ')'
+        };
+      }
+      var blob = Utilities.newBlob(bytes, uploadRow.mime_type, uploadRow.file_name);
+      var caption = chunkCount > 1
+        ? uploadRow.file_name + ' part ' + (idx + 1) + '/' + chunkCount
+        : uploadRow.file_name;
+      var result = tgPost_(token, 'sendDocument', {
+        chat_id: chatId,
+        caption: caption,
+        document: blob
+      });
+      if (!result.ok) {
+        return {
+          ok: false,
+          error: 'telegram upload failed: ' + (result.error || 'unknown telegram error'),
+          retry_after: Number(result.retry_after) || 0
+        };
+      }
+      var doc = (result.result && result.result.document) || {};
+      var message = result.result || {};
+      if (!doc.file_id) {
+        return { ok: false, error: 'telegram did not return a document file_id' };
+      }
+      appendRow_('chunks', {
+        bot_token_hash: h,
+        file_id: fileId,
+        upload_id: uploadId,
+        chunk_index: idx,
+        telegram_file_id: doc.file_id,
+        telegram_message_id: message.message_id,
+        chunk_size: doc.file_size || bytes.length,
+        uploaded_at: nowIso_()
+      });
     }
-    var expectedLen = idx < chunkCount - 1
-      ? CHUNK_SIZE
-      : fileSize - idx * CHUNK_SIZE;
-    if (bytes.length !== expectedLen) {
-      return {
-        ok: false,
-        error: 'chunk size mismatch (expected ' + expectedLen + ' bytes, got ' + bytes.length + ')'
-      };
-    }
-    var blob = Utilities.newBlob(bytes, uploadRow.mime_type, uploadRow.file_name);
-    var caption = chunkCount > 1
-      ? uploadRow.file_name + ' part ' + (idx + 1) + '/' + chunkCount
-      : uploadRow.file_name;
-    var result = tgPost_(token, 'sendDocument', {
-      chat_id: chatId,
-      caption: caption,
-      document: blob
-    });
-    if (!result.ok) {
-      return { ok: false, error: 'telegram upload failed: ' + (result.error || 'unknown telegram error') };
-    }
-    var doc = (result.result && result.result.document) || {};
-    var message = result.result || {};
-    if (!doc.file_id) {
-      return { ok: false, error: 'telegram did not return a document file_id' };
-    }
-    appendRow_('chunks', {
-      bot_token_hash: h,
-      file_id: fileId,
-      upload_id: uploadId,
-      chunk_index: idx,
-      telegram_file_id: doc.file_id,
-      telegram_message_id: message.message_id,
-      chunk_size: doc.file_size || bytes.length,
-      uploaded_at: nowIso_()
-    });
     uploadRow.next_index = idx + 1;
     if (idx < chunkCount - 1) {
       withLock_(function () {
@@ -1519,13 +1561,14 @@ function handleFilesUpload_(body) {
 
   // ---- Final chunk: verify manifest from the chunks sheet and commit ----
   var allChunksTable = readTable_('chunks');
-  var manifest = [];
+  var byIndex = {};
   for (var k = 0; k < allChunksTable.rows.length; k++) {
     var row = allChunksTable.rows[k];
     if (String(row.bot_token_hash) === h && String(row.file_id) === fileId) {
-      manifest.push(chunkRowToEntry_(row));
+      byIndex[Number(row.chunk_index)] = chunkRowToEntry_(row);
     }
   }
+  var manifest = Object.keys(byIndex).map(function (key) { return byIndex[key]; });
   manifest.sort(function (a, b) { return a.chunk_index - b.chunk_index; });
   if (manifest.length !== chunkCount) {
     return { ok: false, error: 'upload incomplete: missing chunks' };
