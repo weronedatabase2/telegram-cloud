@@ -41,8 +41,10 @@ const ALLOWED_METHODS = new Set([
 const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
 const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
-const VERSION = '2.2.0';
+const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
+const VERSION = '2.3.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
+const VERIFY_NONCE_TTL_SECONDS = 600;
 const MAX_ALLOWED_USERS = 50;
 const MAX_EXPIRY_HOURS = 24 * 365;
 
@@ -289,6 +291,279 @@ async function removeInboxEntry(kv, username, shareId) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* One-tap personal Telegram @username verification                          */
+/* ------------------------------------------------------------------------- */
+
+async function getVerifiedHandle(kv, ownerHash) {
+  if (!kv || !ownerHash) return null;
+  const rec = await kvReadJson(kv, `user_handle:${ownerHash}`, null);
+  if (!rec || !rec.username) return null;
+  return rec;
+}
+
+async function sendVerifyBotMessage(verifyToken, chatId, text) {
+  try {
+    await fetch(`https://api.telegram.org/bot${verifyToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+  } catch (err) {}
+}
+
+async function handleVerifyStart(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!env.VERIFY_BOT_TOKEN) {
+    return jsonResponse(
+      { ok: false, error: 'Personal @username verification is not configured on this Worker yet.' },
+      503,
+      corsHeaders
+    );
+  }
+
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const caller = await verifyBotIdentity(token);
+  if (!caller.ok) {
+    return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
+  }
+
+  const verifyBot = await verifyBotIdentity(env.VERIFY_BOT_TOKEN);
+  if (!verifyBot.ok || !verifyBot.rawUsername) {
+    return jsonResponse({ ok: false, error: 'Could not reach the verification bot on Telegram.' }, 502, corsHeaders);
+  }
+
+  const nonce = `v_${randomShareId(22)}`;
+  await env.SHARES_KV.put(
+    `verify_nonce:${nonce}`,
+    JSON.stringify({
+      owner_hash: caller.hash,
+      bot_username: caller.rawUsername || caller.username,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    }),
+    { expirationTtl: VERIFY_NONCE_TTL_SECONDS }
+  );
+
+  return jsonResponse(
+    {
+      ok: true,
+      nonce,
+      verify_bot_username: verifyBot.rawUsername,
+      deep_link: `https://t.me/${verifyBot.rawUsername}?start=${nonce}`,
+      expires_in_seconds: VERIFY_NONCE_TTL_SECONDS,
+    },
+    200,
+    corsHeaders
+  );
+}
+
+async function handleVerifyWebhook(request, env) {
+  if (request.method !== 'POST') {
+    return new Response('Method not allowed', { status: 405 });
+  }
+  if (!env?.SHARES_KV || !env?.VERIFY_BOT_TOKEN) {
+    return new Response('Not configured', { status: 503 });
+  }
+  if (env.VERIFY_WEBHOOK_SECRET) {
+    const incomingSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+    if (incomingSecret !== env.VERIFY_WEBHOOK_SECRET) {
+      return new Response('Forbidden', { status: 403 });
+    }
+  }
+
+  let update;
+  try { update = await request.json(); } catch (err) {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  const msg = update?.message;
+  const chatId = msg?.chat?.id;
+  const from = msg?.from;
+  const text = String(msg?.text || '').trim();
+  if (!chatId || !from) return new Response('ok', { status: 200 });
+
+  if (!text.startsWith('/start')) {
+    await sendVerifyBotMessage(
+      env.VERIFY_BOT_TOKEN,
+      chatId,
+      'Open Telegram Cloud and tap "Verify my @username" to get a verification link.'
+    );
+    return new Response('ok', { status: 200 });
+  }
+
+  const parts = text.split(/\s+/);
+  const nonce = parts[1] || '';
+  if (!NONCE_RE.test(nonce)) {
+    await sendVerifyBotMessage(
+      env.VERIFY_BOT_TOKEN,
+      chatId,
+      'Open Telegram Cloud and tap "Verify my @username" to link your Telegram handle.'
+    );
+    return new Response('ok', { status: 200 });
+  }
+
+  const nonceKey = `verify_nonce:${nonce}`;
+  const nonceRec = await kvReadJson(env.SHARES_KV, nonceKey, null);
+  if (!nonceRec || !nonceRec.owner_hash) {
+    await sendVerifyBotMessage(
+      env.VERIFY_BOT_TOKEN,
+      chatId,
+      'That verification link has expired. Return to Telegram Cloud and tap Verify again.'
+    );
+    return new Response('ok', { status: 200 });
+  }
+
+  const rawUsername = String(from.username || '').trim();
+  const normUsername = normalizeUsername(rawUsername);
+  if (!normUsername) {
+    await env.SHARES_KV.put(
+      nonceKey,
+      JSON.stringify({
+        ...nonceRec,
+        status: 'error',
+        error: 'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then try again.',
+      }),
+      { expirationTtl: 180 }
+    );
+    await sendVerifyBotMessage(
+      env.VERIFY_BOT_TOKEN,
+      chatId,
+      'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then tap Verify again in Telegram Cloud.'
+    );
+    return new Response('ok', { status: 200 });
+  }
+
+  const ownerHash = nonceRec.owner_hash;
+  const verifiedAt = new Date().toISOString();
+
+  // Clean up any prior binding for this storage bot or this Telegram handle.
+  const prevForOwner = await getVerifiedHandle(env.SHARES_KV, ownerHash);
+  if (prevForOwner && prevForOwner.username && prevForOwner.username !== normUsername) {
+    await env.SHARES_KV.delete(`handle_owner:${prevForOwner.username}`);
+  }
+  const prevForHandle = await kvReadJson(env.SHARES_KV, `handle_owner:${normUsername}`, null);
+  if (prevForHandle && prevForHandle.owner_hash && prevForHandle.owner_hash !== ownerHash) {
+    await env.SHARES_KV.delete(`user_handle:${prevForHandle.owner_hash}`);
+  }
+
+  await env.SHARES_KV.put(
+    `user_handle:${ownerHash}`,
+    JSON.stringify({
+      username: normUsername,
+      raw_username: rawUsername,
+      telegram_id: String(from.id || ''),
+      verified_at: verifiedAt,
+    })
+  );
+  await env.SHARES_KV.put(
+    `handle_owner:${normUsername}`,
+    JSON.stringify({
+      owner_hash: ownerHash,
+      telegram_id: String(from.id || ''),
+      verified_at: verifiedAt,
+    })
+  );
+  await env.SHARES_KV.put(
+    nonceKey,
+    JSON.stringify({
+      ...nonceRec,
+      status: 'verified',
+      username: normUsername,
+      raw_username: rawUsername,
+      verified_at: verifiedAt,
+    }),
+    { expirationTtl: 180 }
+  );
+
+  await sendVerifyBotMessage(
+    env.VERIFY_BOT_TOKEN,
+    chatId,
+    `✅ Verified! Your Telegram handle @${rawUsername} is now linked to Telegram Cloud. You can return to the app.`
+  );
+  return new Response('ok', { status: 200 });
+}
+
+async function handleVerifyStatus(request, url, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const nonce = String(url.searchParams.get('nonce') || '').trim();
+  if (!NONCE_RE.test(nonce)) {
+    return jsonResponse({ ok: false, error: 'Invalid verification nonce' }, 400, corsHeaders);
+  }
+
+  const callerHash = await sha256Hex(token);
+  const rec = await kvReadJson(env.SHARES_KV, `verify_nonce:${nonce}`, null);
+  if (!rec) {
+    return jsonResponse({ ok: true, status: 'expired' }, 200, corsHeaders);
+  }
+  if (rec.owner_hash !== callerHash) {
+    return jsonResponse({ ok: false, error: 'Forbidden' }, 403, corsHeaders);
+  }
+
+  if (rec.status === 'verified') {
+    return jsonResponse(
+      { ok: true, status: 'verified', username: rec.raw_username || rec.username, verified_at: rec.verified_at },
+      200,
+      corsHeaders
+    );
+  }
+  if (rec.status === 'error') {
+    return jsonResponse({ ok: true, status: 'error', error: rec.error || 'Verification failed.' }, 200, corsHeaders);
+  }
+  return jsonResponse({ ok: true, status: 'pending' }, 200, corsHeaders);
+}
+
+async function handleVerifyMe(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const ownerHash = await sha256Hex(token);
+
+  if (request.method === 'DELETE') {
+    const existing = await getVerifiedHandle(env.SHARES_KV, ownerHash);
+    if (existing?.username) {
+      await env.SHARES_KV.delete(`handle_owner:${existing.username}`);
+    }
+    await env.SHARES_KV.delete(`user_handle:${ownerHash}`);
+    return jsonResponse({ ok: true, unlinked: true }, 200, corsHeaders);
+  }
+
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  const existing = await getVerifiedHandle(env.SHARES_KV, ownerHash);
+  return jsonResponse(
+    {
+      ok: true,
+      verification_enabled: Boolean(env.VERIFY_BOT_TOKEN),
+      verified: Boolean(existing?.username),
+      username: existing?.raw_username || existing?.username || null,
+      verified_at: existing?.verified_at || null,
+    },
+    200,
+    corsHeaders
+  );
+}
+
+/* ------------------------------------------------------------------------- */
 /* Share endpoint handlers                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -397,6 +672,8 @@ async function handleShareCreate(request, env, corsHeaders) {
 
   const shareId = randomShareId(12);
   const sealed = await sealJson(sealedPayload, env.SHARE_SECRET);
+  const verifiedOwner = await getVerifiedHandle(env.SHARES_KV, owner.hash);
+  const ownerDisplayUsername = verifiedOwner?.raw_username || owner.rawUsername || owner.username;
   const record = {
     v: 1,
     id: shareId,
@@ -404,7 +681,7 @@ async function handleShareCreate(request, env, corsHeaders) {
     access,
     allowed_users: allowedUsers,
     owner_hash: owner.hash,
-    owner_username: owner.rawUsername || owner.username,
+    owner_username: ownerDisplayUsername,
     created_at: new Date().toISOString(),
     expires_at: expiresAt,
     meta: {
@@ -425,7 +702,7 @@ async function handleShareCreate(request, env, corsHeaders) {
   return jsonResponse({ ok: true, share: publicShareView(record, true) }, 201, corsHeaders);
 }
 
-async function authorizeShareAccess(request, record) {
+async function authorizeShareAccess(request, record, env) {
   const token = extractToken(request);
   let callerHash = null;
   let callerIdentity = null;
@@ -462,10 +739,22 @@ async function authorizeShareAccess(request, record) {
     };
   }
 
+  const verifiedPersonal = await getVerifiedHandle(env?.SHARES_KV, callerIdentity.hash);
+  const callerHandles = [];
+  if (verifiedPersonal?.username) callerHandles.push(verifiedPersonal.username);
+  if (callerIdentity.username) callerHandles.push(callerIdentity.username);
+
   const allowedList = Array.isArray(record.allowed_users) ? record.allowed_users : [];
-  if (callerIdentity.username && allowedList.includes(callerIdentity.username)) {
+  if (callerHandles.some((h) => allowedList.includes(h))) {
     return { allowed: true, isOwner: false };
   }
+
+  const shownHandle = verifiedPersonal?.raw_username
+    ? `@${verifiedPersonal.raw_username}`
+    : `@${callerIdentity.rawUsername || callerIdentity.username || 'your bot'}`;
+  const verifyHint = (!verifiedPersonal && env?.VERIFY_BOT_TOKEN)
+    ? ' If it was shared with your personal Telegram @username, verify your handle in Telegram Cloud first.'
+    : '';
 
   return {
     allowed: false,
@@ -473,8 +762,9 @@ async function authorizeShareAccess(request, record) {
     body: {
       ok: false,
       restricted: true,
+      needs_verification: Boolean(!verifiedPersonal && env?.VERIFY_BOT_TOKEN),
       shared_by: record.owner_username || '',
-      error: `This file was not shared with @${callerIdentity.rawUsername || callerIdentity.username || 'your bot'}.`,
+      error: `This file was not shared with ${shownHandle}.${verifyHint}`,
     },
   };
 }
@@ -494,7 +784,7 @@ async function handleShareGet(request, shareId, env, corsHeaders) {
     return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
   }
 
-  const auth = await authorizeShareAccess(request, record);
+  const auth = await authorizeShareAccess(request, record, env);
   if (!auth.allowed) {
     return jsonResponse(auth.body, auth.status, corsHeaders);
   }
@@ -543,7 +833,7 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
     return jsonResponse({ ok: false, error: 'This share link has expired or been revoked.' }, 404, corsHeaders);
   }
 
-  const auth = await authorizeShareAccess(request, record);
+  const auth = await authorizeShareAccess(request, record, env);
   if (!auth.allowed) {
     return jsonResponse(auth.body, auth.status, corsHeaders);
   }
@@ -683,30 +973,46 @@ async function handleSharesInbox(request, env, corsHeaders) {
   if (!caller.ok) {
     return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
   }
-  if (!caller.username) {
-    return jsonResponse({ ok: true, username: '', shares: [] }, 200, corsHeaders);
+  const verifiedPersonal = await getVerifiedHandle(env.SHARES_KV, caller.hash);
+  const handles = [];
+  if (verifiedPersonal?.username) handles.push(verifiedPersonal.username);
+  if (caller.username && !handles.includes(caller.username)) handles.push(caller.username);
+
+  if (!handles.length) {
+    return jsonResponse({ ok: true, username: '', verified_username: null, shares: [] }, 200, corsHeaders);
   }
 
-  const key = `inbox:${caller.username}`;
-  const ids = await kvReadJson(env.SHARES_KV, key, []);
-  const records = await Promise.all(ids.map((id) => kvReadJson(env.SHARES_KV, `share:${id}`, null)));
-
-  const live = [];
-  const liveIds = [];
-  for (let i = 0; i < ids.length; i++) {
-    const rec = records[i];
-    if (rec && !isExpired(rec) && rec.access === 'restricted' &&
-        Array.isArray(rec.allowed_users) && rec.allowed_users.includes(caller.username)) {
-      live.push(publicShareView(rec, rec.owner_hash === caller.hash));
-      liveIds.push(ids[i]);
+  const liveMap = new Map();
+  for (const handle of handles) {
+    const key = `inbox:${handle}`;
+    const ids = await kvReadJson(env.SHARES_KV, key, []);
+    const records = await Promise.all(ids.map((id) => kvReadJson(env.SHARES_KV, `share:${id}`, null)));
+    const liveIds = [];
+    for (let i = 0; i < ids.length; i++) {
+      const rec = records[i];
+      if (rec && !isExpired(rec) && rec.access === 'restricted' &&
+          Array.isArray(rec.allowed_users) && rec.allowed_users.includes(handle)) {
+        liveIds.push(ids[i]);
+        if (!liveMap.has(rec.id)) liveMap.set(rec.id, publicShareView(rec, rec.owner_hash === caller.hash));
+      }
+    }
+    if (liveIds.length !== ids.length) {
+      if (liveIds.length) await env.SHARES_KV.put(key, JSON.stringify(liveIds));
+      else await env.SHARES_KV.delete(key);
     }
   }
-  if (liveIds.length !== ids.length) {
-    if (liveIds.length) await env.SHARES_KV.put(key, JSON.stringify(liveIds));
-    else await env.SHARES_KV.delete(key);
-  }
-  live.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-  return jsonResponse({ ok: true, username: caller.rawUsername || caller.username, shares: live }, 200, corsHeaders);
+
+  const live = [...liveMap.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return jsonResponse(
+    {
+      ok: true,
+      username: verifiedPersonal?.raw_username || caller.rawUsername || caller.username,
+      verified_username: verifiedPersonal?.raw_username || null,
+      shares: live,
+    },
+    200,
+    corsHeaders
+  );
 }
 
 /* ------------------------------------------------------------------------- */
@@ -866,6 +1172,14 @@ async function handleDirectDownload(request, url, corsHeaders) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    // Telegram webhook endpoint does not send browser Origin headers.
+    if (path === '/verify/webhook') {
+      return handleVerifyWebhook(request, env);
+    }
+
     const cors = resolveCors(request, env);
     if (!cors.allowed) {
       return jsonResponse({ ok: false, error: 'Origin not allowed' }, 403, {});
@@ -875,9 +1189,6 @@ export default {
       return new Response(null, { status: 204, headers: cors.headers });
     }
 
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-
     if ((path === '/' || path === '/ping') && request.method === 'GET') {
       return jsonResponse(
         {
@@ -885,10 +1196,21 @@ export default {
           service: 'telegram-cloud-worker',
           version: VERSION,
           sharing: Boolean(env?.SHARES_KV && env?.SHARE_SECRET),
+          handle_verification: Boolean(env?.SHARES_KV && env?.VERIFY_BOT_TOKEN),
         },
         200,
         cors.headers
       );
+    }
+
+    if (path === '/verify/start') {
+      return handleVerifyStart(request, env, cors.headers);
+    }
+    if (path === '/verify/status') {
+      return handleVerifyStatus(request, url, env, cors.headers);
+    }
+    if (path === '/verify/me') {
+      return handleVerifyMe(request, env, cors.headers);
     }
 
     if (path === '/share/create') {

@@ -7,7 +7,7 @@ const els = {
   shareFileMeta: $('share-file-meta'), shareFileBadges: $('share-file-badges'),
   btnSharePreview: $('btn-share-preview'), btnShareDownload: $('btn-share-download'), btnShareSave: $('btn-share-save'),
   shareViewError: $('share-view-error'), shareErrorMsg: $('share-error-msg'),
-  btnShareSignin: $('btn-share-signin'), btnShareSwitch: $('btn-share-switch'),
+  btnShareSignin: $('btn-share-signin'), btnShareSwitch: $('btn-share-switch'), btnShareVerify: $('btn-share-verify'),
   setupView: $('setup-view'), setupShareBanner: $('setup-share-banner'), tutorialVideo: $('tutorial-video'),
   step1: $('setup-step-1'), step2: $('setup-step-2'),
   tokenInput: $('token-input'), btnToggleToken: $('btn-toggle-token'), btnValidate: $('btn-validate'),
@@ -27,7 +27,7 @@ const els = {
   layoutToggle: $('layout-toggle'), viewGridBtn: $('view-grid-btn'), viewListBtn: $('view-list-btn'),
   loading: $('loading'), content: $('content'),
   sharedSection: $('shared-section'), tabSharedInbox: $('tab-shared-inbox'), tabSharedMine: $('tab-shared-mine'),
-  btnCopyHandle: $('btn-copy-handle'), sharedList: $('shared-list'),
+  btnCopyHandle: $('btn-copy-handle'), btnVerifyHandle: $('btn-verify-handle'), sharedList: $('shared-list'),
   foldersSection: $('folders-section'), foldersContainer: $('folders-container'),
   filesSection: $('files-section'), filesHeading: $('files-heading'), filesContainer: $('files-container'),
   emptyState: $('empty-state'), emptyTitle: $('empty-title'), emptyMsg: $('empty-msg'), btnEmptyUpload: $('btn-empty-upload'),
@@ -46,6 +46,9 @@ const els = {
   shareResult: $('share-result'), shareResultUrl: $('share-result-url'), btnShareCopy: $('btn-share-copy'),
   btnShareCancel: $('btn-share-cancel'), btnShareCreate: $('btn-share-create'),
   shareExistingWrap: $('share-existing-wrap'), shareExistingList: $('share-existing-list'),
+  verifyModal: $('verify-modal'), verifyLoading: $('verify-loading'), verifyReady: $('verify-ready'),
+  verifyLink: $('verify-link'), verifyStatus: $('verify-status'), verifyError: $('verify-error'),
+  btnVerifyClose: $('btn-verify-close'),
   previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewToolbar: $('preview-toolbar'),
   previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
   previewLoading: $('preview-loading'), previewLoadingText: $('preview-loading-text'), previewBody: $('preview-body'),
@@ -96,6 +99,8 @@ const state = {
   sharedInbox: [],
   sharedMine: [],
   sharedSubTab: 'inbox',
+  verifiedUsername: null,
+  verificationEnabled: false,
   pendingShareId: null,
   activeShare: null,
   currentPath: '',
@@ -811,17 +816,113 @@ async function restoreFromTelegram(chatId) {
   };
 }
 
-/* ---------------- Sharing API helpers ---------------- */
+/* ---------------- Sharing & Handle Verification API helpers ---------------- */
 async function fetchSharedLists() {
   if (!state.token || !WORKER_URL) return;
-  const [inboxRes, mineRes] = await Promise.all([
+  const [inboxRes, mineRes, meRes] = await Promise.all([
     workerJson('/shares/inbox'),
     workerJson('/shares/mine'),
+    workerJson('/verify/me'),
   ]);
   if (inboxRes.ok && Array.isArray(inboxRes.shares)) state.sharedInbox = inboxRes.shares;
   if (mineRes.ok && Array.isArray(mineRes.shares)) state.sharedMine = mineRes.shares;
+  if (meRes.ok) {
+    state.verificationEnabled = Boolean(meRes.verification_enabled);
+    state.verifiedUsername = meRes.verified ? (meRes.username || null) : null;
+  }
   updateSharedBadge();
+  updateHandleUI();
 }
+
+function updateHandleUI() {
+  if (state.verifiedUsername) {
+    els.btnCopyHandle.textContent = `Your handle: @${state.verifiedUsername} ✓`;
+    els.btnCopyHandle.hidden = false;
+    els.btnVerifyHandle.hidden = true;
+  } else if (state.bot?.username) {
+    els.btnCopyHandle.textContent = `Bot handle: @${state.bot.username}`;
+    els.btnCopyHandle.hidden = false;
+    els.btnVerifyHandle.hidden = !state.verificationEnabled;
+  } else {
+    els.btnCopyHandle.hidden = true;
+    els.btnVerifyHandle.hidden = !state.verificationEnabled;
+  }
+}
+
+let verifyPollTimer = null;
+function stopVerifyPolling() {
+  if (verifyPollTimer) { clearInterval(verifyPollTimer); verifyPollTimer = null; }
+}
+function closeVerifyModal() {
+  stopVerifyPolling();
+  hideModal(els.verifyModal);
+}
+els.btnVerifyClose.addEventListener('click', closeVerifyModal);
+els.verifyModal.addEventListener('click', (e) => { if (e.target === els.verifyModal) closeVerifyModal(); });
+
+async function openVerifyModal({ onVerified = null } = {}) {
+  stopVerifyPolling();
+  els.verifyLoading.hidden = false;
+  els.verifyReady.hidden = true;
+  els.verifyError.hidden = true;
+  els.verifyStatus.textContent = 'Waiting for confirmation from Telegram…';
+  showModal(els.verifyModal);
+
+  const res = await workerJson('/verify/start', { method: 'POST' });
+  els.verifyLoading.hidden = true;
+  if (!res.ok || !res.deep_link || !res.nonce) {
+    els.verifyError.textContent = res.error || 'Could not start verification.';
+    els.verifyError.hidden = false;
+    return;
+  }
+
+  els.verifyLink.href = res.deep_link;
+  els.verifyReady.hidden = false;
+
+  const nonce = res.nonce;
+  const startedAt = Date.now();
+  verifyPollTimer = setInterval(async () => {
+    if (els.verifyModal.hidden || Date.now() - startedAt > 10 * 60 * 1000) {
+      stopVerifyPolling();
+      return;
+    }
+    const st = await workerJson(`/verify/status?nonce=${encodeURIComponent(nonce)}`);
+    if (!st.ok) return;
+    if (st.status === 'verified' && st.username) {
+      stopVerifyPolling();
+      state.verifiedUsername = st.username;
+      updateHandleUI();
+      closeVerifyModal();
+      toast(`Verified as @${st.username}!`);
+      await fetchSharedLists();
+      if (state.mode === 'shared') renderSharedView();
+      if (onVerified) onVerified(st.username);
+    } else if (st.status === 'error') {
+      stopVerifyPolling();
+      els.verifyError.textContent = st.error || 'Verification failed.';
+      els.verifyError.hidden = false;
+    } else if (st.status === 'expired') {
+      stopVerifyPolling();
+      els.verifyError.textContent = 'Verification link expired. Close and try again.';
+      els.verifyError.hidden = false;
+    }
+  }, 2000);
+}
+
+async function unlinkVerifiedHandle() {
+  const res = await workerJson('/verify/me', { method: 'DELETE' });
+  if (res.ok) {
+    state.verifiedUsername = null;
+    updateHandleUI();
+    await fetchSharedLists();
+    if (state.mode === 'shared') renderSharedView();
+    toast('Personal @username unlinked');
+  } else {
+    toast(res.error || 'Could not unlink handle.');
+  }
+}
+
+els.btnVerifyHandle.addEventListener('click', () => openVerifyModal());
 
 function updateSharedBadge() {
   const n = state.sharedInbox.length;
@@ -1271,6 +1372,7 @@ async function openShareLanding(shareId) {
   if (!res.ok) {
     els.shareViewError.hidden = false;
     els.shareErrorMsg.textContent = res.error || 'This share link is unavailable.';
+    els.btnShareVerify.hidden = !res.needs_verification;
     els.btnShareSignin.hidden = !res.auth_required;
     els.btnShareSwitch.hidden = !(res.restricted && state.token);
     return;
@@ -1335,6 +1437,13 @@ function promptSignInForShare() {
 }
 
 els.btnShareSignin.addEventListener('click', promptSignInForShare);
+els.btnShareVerify.addEventListener('click', () => {
+  openVerifyModal({
+    onVerified: () => {
+      if (state.pendingShareId) openShareLanding(state.pendingShareId);
+    },
+  });
+});
 els.btnShareSwitch.addEventListener('click', () => {
   clearSession();
   state.token = ''; state.tokenHash = ''; state.bot = null; state.storageChatId = null;
@@ -1517,14 +1626,12 @@ function applyBotIdentity(bot) {
   els.btnAccount.textContent = initial;
   if (bot.username) {
     els.botTelegramLink.href = `https://t.me/${bot.username}`;
-    els.btnCopyHandle.textContent = `Your handle: @${bot.username}`;
-    els.btnCopyHandle.hidden = false;
-  } else {
-    els.btnCopyHandle.hidden = true;
   }
+  updateHandleUI();
 }
 els.btnCopyHandle.addEventListener('click', () => {
-  if (state.bot?.username) copyText(`@${state.bot.username}`, `Copied @${state.bot.username}`);
+  const handle = state.verifiedUsername || state.bot?.username;
+  if (handle) copyText(`@${handle}`, `Copied @${handle}`);
 });
 async function refreshChatsUI() {
   setBusy(els.btnRefreshChats, true, 'Refreshing…');
@@ -1614,6 +1721,7 @@ els.btnLogout.addEventListener('click', () => {
   state.indexMessageId = null; state.indexFileId = null; state.indexUpdatedAt = null;
   state.files = []; state.folderRecords = []; state.explicitFolders = [];
   state.sharedInbox = []; state.sharedMine = [];
+  state.verifiedUsername = null; state.verificationEnabled = false;
   state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
   clearSession(); closeSidebar(); closeMenu(); updateSharedBadge();
   els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;
@@ -1723,7 +1831,11 @@ function renderSharedView() {
         <p class="text-lg font-medium">${isInbox ? 'Nothing shared with you yet' : 'No active shared links'}</p>
         <p class="mt-1 max-w-sm text-sm text-[#5f6368] dark:text-[#9aa0a6]">
           ${isInbox
-            ? (state.bot?.username ? `Ask another user to share a file with @${esc(state.bot.username)} and it will appear here.` : 'Private files shared with your bot will appear here.')
+            ? (state.verifiedUsername
+                ? `Ask another user to share a file with @${esc(state.verifiedUsername)} and it will appear here.`
+                : (state.verificationEnabled
+                    ? `Tap “Verify your @username” above so friends can share files to your personal Telegram handle (or share your bot handle @${esc(state.bot?.username || '')}).`
+                    : (state.bot?.username ? `Ask another user to share a file with @${esc(state.bot.username)} and it will appear here.` : 'Private files shared with you will appear here.')))
             : 'Open any file’s ⋮ menu and tap Share to create a link.'}
         </p>
       </div>
@@ -2080,12 +2192,18 @@ async function syncFromTelegram() {
 els.btnAccount.addEventListener('click', (e) => {
   const botLine = state.bot ? `${state.bot.first_name || state.bot.username || 'Bot'}${state.storageChatTitle ? ` · ${state.storageChatTitle}` : ''}` : 'Telegram bot';
   const items = [{ header: esc(botLine) }];
-  if (state.bot?.username) {
-    items.push({
-      iconName: 'share',
-      label: `Copy handle (@${state.bot.username})`,
-      action: () => copyText(`@${state.bot.username}`, `Copied @${state.bot.username}`),
-    });
+  if (state.verifiedUsername) {
+    items.push(
+      { iconName: 'share', label: `Copy handle (@${state.verifiedUsername}) ✓`, action: () => copyText(`@${state.verifiedUsername}`, `Copied @${state.verifiedUsername}`) },
+      { iconName: 'info', label: `Unlink @${state.verifiedUsername}`, action: () => unlinkVerifiedHandle() },
+    );
+  } else {
+    if (state.verificationEnabled) {
+      items.push({ iconName: 'share', label: 'Verify my Telegram @username', action: () => openVerifyModal() });
+    }
+    if (state.bot?.username) {
+      items.push({ iconName: 'link', label: `Copy bot handle (@${state.bot.username})`, action: () => copyText(`@${state.bot.username}`, `Copied @${state.bot.username}`) });
+    }
   }
   items.push(
     { iconName: 'refresh', label: 'Restore from Telegram', action: () => syncFromTelegram() },
@@ -2525,6 +2643,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (state.appActive) { els.searchInput.focus(); els.searchInput.select(); } }
   if (e.key === 'Escape') {
     if (!els.previewModal.hidden) closePreview();
+    else if (!els.verifyModal.hidden) closeVerifyModal();
     else if (!els.shareModal.hidden) closeShareModal();
     else if (!els.deleteModal.hidden) closeDelete();
     else if (!els.moveModal.hidden) closeMove();

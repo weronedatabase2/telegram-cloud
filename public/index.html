@@ -67,6 +67,7 @@
       <div id="share-view-error" hidden class="py-4 text-center">
         <p id="share-error-msg" class="text-sm text-[#5f6368] dark:text-[#9aa0a6]"></p>
         <div class="mt-5 flex flex-wrap justify-center gap-2">
+          <button id="btn-share-verify" type="button" hidden class="h-11 rounded-full bg-[#0b57d0] px-6 text-sm font-medium text-white hover:bg-[#0842a0]">Verify my Telegram @username</button>
           <button id="btn-share-signin" type="button" hidden class="h-11 rounded-full bg-[#0b57d0] px-6 text-sm font-medium text-white hover:bg-[#0842a0]">Sign in with your bot</button>
           <button id="btn-share-switch" type="button" hidden class="h-11 rounded-full border border-[#747775] px-5 text-sm font-medium hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/10">Switch bot</button>
         </div>
@@ -237,7 +238,10 @@
               <button id="tab-shared-inbox" type="button" role="tab" aria-selected="true" class="shared-tab is-active">Shared with me</button>
               <button id="tab-shared-mine" type="button" role="tab" aria-selected="false" class="shared-tab">Shared by me</button>
             </div>
-            <button id="btn-copy-handle" type="button" class="rounded-full bg-[#edf2fc] px-3.5 py-1.5 text-xs font-medium text-[#041e49] hover:bg-[#d3e3fd] dark:bg-white/10 dark:text-[#d3e3fd] dark:hover:bg-white/15"></button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-verify-handle" type="button" hidden class="rounded-full bg-[#0b57d0] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0842a0]">Verify your @username</button>
+              <button id="btn-copy-handle" type="button" class="rounded-full bg-[#edf2fc] px-3.5 py-1.5 text-xs font-medium text-[#041e49] hover:bg-[#d3e3fd] dark:bg-white/10 dark:text-[#d3e3fd] dark:hover:bg-white/15"></button>
+            </div>
           </div>
           <div id="shared-list"></div>
         </section>
@@ -354,14 +358,14 @@
           <input type="radio" name="share-access" value="restricted" class="mt-1 accent-[#0b57d0]" />
           <span class="min-w-0 text-sm">
             <strong class="block font-medium">Only specific app users</strong>
-            <span class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Only listed Telegram Cloud bot @usernames can open, download, or save. Appears in their Shared tab.</span>
+            <span class="text-xs text-[#5f6368] dark:text-[#9aa0a6]">Only listed Telegram @usernames (or bot handles) can open, download, or save. Appears in their Shared tab.</span>
           </span>
         </label>
       </fieldset>
 
       <div id="share-users-wrap" hidden class="mt-3">
-        <label for="share-users-input" class="mb-1 block text-xs font-medium text-[#5f6368] dark:text-[#9aa0a6]">Recipient bot @usernames (comma or space separated)</label>
-        <input id="share-users-input" type="text" autocomplete="off" spellcheck="false" placeholder="@alice_drive_bot, @bob_cloud_bot" class="h-11 w-full rounded-xl border border-[#747775] bg-transparent px-3.5 text-sm outline-none focus:border-[#0b57d0] dark:border-[#8e918f]" />
+        <label for="share-users-input" class="mb-1 block text-xs font-medium text-[#5f6368] dark:text-[#9aa0a6]">Recipient Telegram @usernames (comma or space separated)</label>
+        <input id="share-users-input" type="text" autocomplete="off" spellcheck="false" placeholder="@alice, @bob (or @friend_drive_bot)" class="h-11 w-full rounded-xl border border-[#747775] bg-transparent px-3.5 text-sm outline-none focus:border-[#0b57d0] dark:border-[#8e918f]" />
       </div>
 
       <div class="mt-3 flex items-center justify-between gap-3">
@@ -394,6 +398,28 @@
         <div id="share-existing-list" class="mt-2 space-y-2"></div>
       </div>
     </form>
+  </div>
+
+  <!-- Verify Personal Telegram @username Modal -->
+  <div id="verify-modal" class="modal-overlay" hidden>
+    <div class="modal-card !w-[min(100%,26rem)]" role="dialog" aria-modal="true" aria-labelledby="verify-title">
+      <h2 id="verify-title" class="text-xl font-medium">Verify your Telegram @username</h2>
+      <p class="mt-2 text-sm text-[#5f6368] dark:text-[#9aa0a6]">
+        Link your personal Telegram handle in one tap so friends can share files directly to <strong>@you</strong> instead of your bot handle.
+      </p>
+      <div id="verify-loading" class="grid place-items-center py-8"><span class="spinner" aria-label="Loading"></span></div>
+      <div id="verify-ready" hidden class="mt-5">
+        <a id="verify-link" href="#" target="_blank" rel="noopener noreferrer" class="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0b57d0] px-5 text-sm font-medium text-white transition hover:bg-[#0842a0]">
+          <span>Open in Telegram &amp; tap START</span>
+          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17 17 7M9 7h8v8"/></svg>
+        </a>
+        <p id="verify-status" class="mt-3 text-center text-xs text-[#5f6368] dark:text-[#9aa0a6]">Waiting for confirmation from Telegram…</p>
+      </div>
+      <p id="verify-error" hidden class="mt-4 text-sm text-[#b3261e] dark:text-[#f2b8b5]" role="alert"></p>
+      <div class="mt-6 flex justify-end">
+        <button id="btn-verify-close" type="button" class="dialog-btn">Close</button>
+      </div>
+    </div>
   </div>
 
   <!-- Multi-Format File Viewer Modal -->
