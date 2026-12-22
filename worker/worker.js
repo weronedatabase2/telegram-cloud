@@ -31,6 +31,8 @@ const ALLOWED_METHODS = new Set([
   'getMe',
   'getUpdates',
   'getChat',
+  'sendMessage',
+  'sendPhoto',
   'sendDocument',
   'getFile',
   'pinChatMessage',
@@ -44,7 +46,7 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.5.0';
+const VERSION = '2.5.1';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;

@@ -177,6 +177,11 @@
           <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>
           <span>Recent</span>
         </button>
+        <button id="nav-chat" type="button" class="nav-item">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"/></svg>
+          <span class="flex-1">Bot Chat</span>
+          <span id="chat-badge" hidden class="rounded-full bg-[#0b57d0] px-2 py-0.5 text-xs font-medium text-white"></span>
+        </button>
       </nav>
 
       <div class="mt-8 min-h-0 flex-1 overflow-y-auto">
@@ -241,6 +246,39 @@
             </div>
           </div>
           <div id="shared-list"></div>
+        </section>
+
+        <!-- Bot Chat View -->
+        <section id="chat-section" hidden class="mt-4 flex h-[calc(100dvh-13.5rem)] min-h-[24rem] flex-col overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 md:h-[calc(100dvh-10.5rem)] dark:bg-[#1f1f1f] dark:ring-white/10" aria-label="Bot chat">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/5 px-4 py-3 dark:border-white/10">
+            <div class="flex min-w-0 items-center gap-3">
+              <span id="chat-header-avatar" class="grid size-9 shrink-0 place-items-center rounded-full bg-[#d3e3fd] text-sm font-semibold text-[#041e49] dark:bg-[#004a77] dark:text-[#d3e3fd]">B</span>
+              <div class="min-w-0">
+                <p id="chat-header-title" class="truncate text-sm font-medium">Bot Chat</p>
+                <p class="flex items-center gap-1.5 text-[11px] text-[#5f6368] dark:text-[#9aa0a6]">
+                  <span class="size-1.5 rounded-full bg-[#188038] dark:bg-[#81c995]"></span>
+                  <span id="chat-header-sub">Live sync with Telegram</span>
+                </p>
+              </div>
+            </div>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button id="btn-chat-sync" type="button" class="viewer-chip">Sync</button>
+              <a id="btn-chat-open-tg" href="https://t.me" target="_blank" rel="noopener noreferrer" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Open in Telegram ↗</a>
+            </div>
+          </div>
+
+          <div id="chat-messages" class="min-h-0 flex-1 space-y-2 overflow-y-auto bg-[#f8fafd] px-3 py-4 sm:px-5 dark:bg-[#131314]"></div>
+
+          <form id="chat-form" class="flex items-end gap-2 border-t border-black/5 bg-white p-2.5 sm:px-4 sm:py-3 dark:border-white/10 dark:bg-[#1f1f1f]">
+            <input id="chat-file-input" type="file" class="hidden" />
+            <button id="btn-chat-attach" type="button" class="icon-btn shrink-0" aria-label="Attach file to chat" title="Send file or photo">
+              <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            </button>
+            <textarea id="chat-input" rows="1" placeholder="Write a message to your bot chat…" enterkeyhint="send" class="max-h-32 min-h-[2.6rem] min-w-0 flex-1 resize-none rounded-2xl bg-[#f0f4f9] px-4 py-2.5 text-sm leading-5 outline-none placeholder:text-[#5f6368] focus:ring-2 focus:ring-[#0b57d0]/30 dark:bg-[#2b2c2f] dark:placeholder:text-[#9aa0a6]"></textarea>
+            <button id="btn-chat-send" type="submit" class="grid size-10 shrink-0 place-items-center rounded-full bg-[#0b57d0] text-white transition hover:bg-[#0842a0] disabled:opacity-40" aria-label="Send message">
+              <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4 20-7Z"/></svg>
+            </button>
+          </form>
         </section>
 
         <section id="content" aria-label="Files">

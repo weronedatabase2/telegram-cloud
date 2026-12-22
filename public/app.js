@@ -18,7 +18,7 @@ const els = {
   appView: $('app-view'), sidebar: $('sidebar'), sidebarScrim: $('sidebar-scrim'),
   btnOpenSidebar: $('btn-open-sidebar'), btnSidebarClose: $('btn-sidebar-close'),
   btnNew: $('btn-new'), navDrive: $('nav-drive'), navShared: $('nav-shared'), sharedBadge: $('shared-badge'),
-  navRecent: $('nav-recent'),
+  navRecent: $('nav-recent'), navChat: $('nav-chat'), chatBadge: $('chat-badge'),
   folderTree: $('folder-tree'), storageSummary: $('storage-summary'), sidebarChat: $('sidebar-chat'),
   btnLogout: $('btn-logout'), btnAccount: $('btn-account'),
   searchInput: $('search-input'), btnClearSearch: $('btn-clear-search'),
@@ -28,6 +28,10 @@ const els = {
   loading: $('loading'), content: $('content'),
   sharedSection: $('shared-section'), tabSharedInbox: $('tab-shared-inbox'), tabSharedMine: $('tab-shared-mine'),
   btnCopyHandle: $('btn-copy-handle'), btnVerifyHandle: $('btn-verify-handle'), sharedList: $('shared-list'),
+  chatSection: $('chat-section'), chatHeaderAvatar: $('chat-header-avatar'), chatHeaderTitle: $('chat-header-title'),
+  chatHeaderSub: $('chat-header-sub'), btnChatSync: $('btn-chat-sync'), btnChatOpenTg: $('btn-chat-open-tg'),
+  chatMessages: $('chat-messages'), chatForm: $('chat-form'), chatFileInput: $('chat-file-input'),
+  btnChatAttach: $('btn-chat-attach'), chatInput: $('chat-input'), btnChatSend: $('btn-chat-send'),
   foldersSection: $('folders-section'), foldersContainer: $('folders-container'),
   filesSection: $('files-section'), filesHeading: $('files-heading'), filesContainer: $('files-container'),
   emptyState: $('empty-state'), emptyTitle: $('empty-title'), emptyMsg: $('empty-msg'), btnEmptyUpload: $('btn-empty-upload'),
@@ -98,6 +102,9 @@ const state = {
   files: [],
   folderRecords: [], // [{ path, created_at }]
   explicitFolders: [],
+  chatMessages: [], // [{ message_id, chat_id, direction, sender, text, date, attachment }]
+  chatUnread: 0,
+  chatUpdateOffset: 0,
   sharedInbox: [],
   sharedMine: [],
   sharedSubTab: 'inbox',
@@ -106,7 +113,7 @@ const state = {
   pendingShareId: null,
   activeShare: null,
   currentPath: '',
-  mode: 'drive', // 'drive' | 'shared' | 'recent'
+  mode: 'drive', // 'drive' | 'shared' | 'recent' | 'chat'
   query: '',
   view: 'grid',
   appActive: false,
@@ -394,6 +401,7 @@ async function writeDriveCache() {
     indexUpdatedAt: state.indexUpdatedAt || null,
     files: state.files,
     folders: state.folderRecords,
+    chatMessages: state.chatMessages,
   };
   return new Promise((resolve) => {
     try {
@@ -682,7 +690,40 @@ function normalizeIndexPayload(payload, fallbackChatId) {
     });
   }
   folders.sort((a, b) => a.path.localeCompare(b.path));
-  return { files, folders };
+  const rawChat = Array.isArray(payload.chat_messages) ? payload.chat_messages : [];
+  const chatMessages = normalizeChatMessages(rawChat, payload.storage_chat_id || fallbackChatId || '');
+  return { files, folders, chatMessages };
+}
+
+const CHAT_MAX_MESSAGES = 500;
+function normalizeChatMessages(rawList, fallbackChatId = '') {
+  const byId = new Map();
+  for (const item of rawList || []) {
+    if (!item || typeof item !== 'object') continue;
+    const mid = Number(item.message_id);
+    if (!Number.isInteger(mid) || mid <= 0) continue;
+    const att = item.attachment && typeof item.attachment === 'object' && item.attachment.file_id
+      ? {
+          kind: String(item.attachment.kind || 'document'),
+          file_id: String(item.attachment.file_id),
+          file_name: String(item.attachment.file_name || 'attachment'),
+          file_size: Number(item.attachment.file_size) || 0,
+          mime_type: String(item.attachment.mime_type || 'application/octet-stream'),
+        }
+      : null;
+    byId.set(mid, {
+      message_id: mid,
+      chat_id: String(item.chat_id || fallbackChatId || ''),
+      direction: item.direction === 'out' ? 'out' : 'in',
+      sender: String(item.sender || (item.direction === 'out' ? 'Bot' : 'You')),
+      text: String(item.text || ''),
+      date: Number(item.date) || Date.now(),
+      attachment: att,
+    });
+  }
+  return [...byId.values()]
+    .sort((a, b) => (a.date - b.date) || (a.message_id - b.message_id))
+    .slice(-CHAT_MAX_MESSAGES);
 }
 
 function buildIndexPayload() {
@@ -711,6 +752,7 @@ function buildIndexPayload() {
     updated_at: nowIso(),
     files,
     folders: state.folderRecords.map((f) => ({ path: f.path, created_at: f.created_at || '' })),
+    chat_messages: state.chatMessages.slice(-CHAT_MAX_MESSAGES),
   };
 }
 
@@ -817,11 +859,14 @@ async function restoreFromTelegram(chatId) {
   const found = await fetchPinnedIndex(chatId);
   if (!found.ok) return found;
 
-  const { files, folders } = normalizeIndexPayload(found.index, chatId);
+  const { files, folders, chatMessages } = normalizeIndexPayload(found.index, chatId);
   const chatTitle = found.index.chat_title || found.chatInfo?.title || found.chatInfo?.first_name || state.storageChatTitle;
 
   state.files = files;
   setFolderRecords(folders);
+  if (chatMessages.length) {
+    state.chatMessages = normalizeChatMessages([...state.chatMessages, ...chatMessages], chatId);
+  }
   state.storageChatId = String(chatId);
   state.storageChatTitle = chatTitle || state.storageChatTitle;
   state.indexMessageId = found.pinnedMessageId;
@@ -1227,8 +1272,9 @@ async function loadData({ forceRemote = false } = {}) {
   els.loading.hidden = false;
   els.content.hidden = true;
   els.sharedSection.hidden = true;
+  if (els.chatSection) els.chatSection.hidden = true;
   try {
-    const tasks = [fetchSharedLists()];
+    const tasks = [fetchSharedLists(), pollBotChat({ silent: true })];
     if (state.storageChatId) {
       tasks.push((async () => {
         const chat = await tgCall('getChat', { params: { chat_id: String(state.storageChatId) } });
@@ -2049,11 +2095,12 @@ els.btnLogout.addEventListener('click', () => {
   state.storageChatId = null; state.storageChatTitle = null;
   state.indexMessageId = null; state.indexFileId = null; state.indexUpdatedAt = null;
   state.files = []; state.folderRecords = []; state.explicitFolders = [];
+  state.chatMessages = []; state.chatUnread = 0; state.chatUpdateOffset = 0; stopChatPolling();
   state.sharedInbox = []; state.sharedMine = [];
   state.verifiedUsername = null; state.verificationEnabled = false; autoVerifyAttempted = false;
   imageBlobCache.clear(); imageCacheBytes = 0;
   state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
-  clearSession(); closeSidebar(); closeMenu(); updateSharedBadge();
+  clearSession(); closeSidebar(); closeMenu(); updateSharedBadge(); updateChatBadge();
   els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;
   els.setupShareBanner.hidden = true;
   els.step1.hidden = false; els.step2.hidden = true; els.tokenInput.value = '';
@@ -2109,9 +2156,11 @@ function renderNav() {
   const isDrive = state.mode === 'drive' || Boolean(state.query);
   const isShared = state.mode === 'shared' && !state.query;
   const isRecent = state.mode === 'recent' && !state.query;
+  const isChat = state.mode === 'chat' && !state.query;
   els.navDrive.classList.toggle('is-active', isDrive);
   els.navShared.classList.toggle('is-active', isShared);
   els.navRecent.classList.toggle('is-active', isRecent);
+  els.navChat?.classList.toggle('is-active', isChat);
   els.mNavDrive.classList.toggle('is-active', isDrive);
   els.mNavShared.classList.toggle('is-active', isShared);
   els.mNavRecent.classList.toggle('is-active', isRecent);
@@ -2138,6 +2187,7 @@ function renderBreadcrumb() {
   if (state.query) { els.breadcrumb.innerHTML = `<span class="truncate">Results for “${esc(state.query.trim())}”</span>`; return; }
   if (state.mode === 'shared') { els.breadcrumb.innerHTML = '<span>Shared</span>'; return; }
   if (state.mode === 'recent') { els.breadcrumb.innerHTML = '<span>Recent</span>'; return; }
+  if (state.mode === 'chat') { els.breadcrumb.innerHTML = '<span>Bot Chat</span>'; return; }
   const parts = state.currentPath ? state.currentPath.split('/') : [];
   let html = `<button type="button" class="max-w-[8rem] truncate rounded-lg px-1 hover:bg-black/5 dark:hover:bg-white/10 ${parts.length ? 'opacity-70 max-sm:hidden' : ''}" data-crumb="">My Drive</button>`;
   parts.forEach((part, i) => {
@@ -2313,11 +2363,18 @@ function renderItemGrid(items, container) {
 }
 function renderContent() {
   const showShared = state.mode === 'shared' && !state.query;
+  const showChat = state.mode === 'chat' && !state.query;
   els.sharedSection.hidden = !showShared;
-  els.content.hidden = showShared;
-  els.layoutToggle.hidden = showShared;
+  if (els.chatSection) els.chatSection.hidden = !showChat;
+  els.content.hidden = showShared || showChat;
+  els.layoutToggle.hidden = showShared || showChat;
   if (showShared) {
     renderSharedView();
+    els.btnClearSearch.hidden = true;
+    return;
+  }
+  if (showChat) {
+    renderChatView();
     els.btnClearSearch.hidden = true;
     return;
   }
@@ -2341,19 +2398,27 @@ function renderContent() {
   els.btnClearSearch.hidden = !state.query;
 }
 function renderAll() { renderNav(); renderTree(); renderBreadcrumb(); renderContent(); }
-function goDrive(path = '') { state.mode = 'drive'; state.currentPath = path; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
+function goDrive(path = '') { stopChatPolling(); state.mode = 'drive'; state.currentPath = path; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
 async function goShared() {
+  stopChatPolling();
   state.mode = 'shared'; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 });
   await fetchSharedLists();
   if (state.mode === 'shared') renderSharedView();
 }
-function goRecent() { state.mode = 'recent'; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
+function goRecent() { stopChatPolling(); state.mode = 'recent'; state.query = ''; els.searchInput.value = ''; closeSidebar(); renderAll(); window.scrollTo({ top: 0 }); }
+async function goChat() {
+  state.mode = 'chat'; state.query = ''; els.searchInput.value = ''; state.chatUnread = 0;
+  updateChatBadge(); closeSidebar(); renderAll(); window.scrollTo({ top: 0 });
+  startChatPolling();
+  await pollBotChat({ forceScroll: true });
+}
 els.navDrive.addEventListener('click', () => goDrive(''));
 els.mNavDrive.addEventListener('click', () => goDrive(''));
 els.navShared.addEventListener('click', goShared);
 els.mNavShared.addEventListener('click', goShared);
 els.navRecent.addEventListener('click', goRecent);
 els.mNavRecent.addEventListener('click', goRecent);
+els.navChat?.addEventListener('click', goChat);
 els.btnBack.addEventListener('click', () => goDrive(parentPath(state.currentPath)));
 els.breadcrumb.addEventListener('click', (e) => { const b = e.target.closest('[data-crumb]'); if (b) goDrive(b.dataset.crumb || ''); });
 els.folderTree.addEventListener('click', (e) => { const b = e.target.closest('[data-tree-folder]'); if (b) goDrive(b.dataset.treeFolder); });
@@ -2364,7 +2429,467 @@ els.searchInput.addEventListener('input', () => {
   searchTimer = setTimeout(() => { state.query = els.searchInput.value; renderNav(); renderBreadcrumb(); renderContent(); }, 160);
 });
 els.btnClearSearch.addEventListener('click', () => { els.searchInput.value = ''; state.query = ''; renderAll(); els.searchInput.focus(); });
-els.btnRefresh.addEventListener('click', async () => { await loadData({ forceRemote: true }); toast('Updated'); });
+els.btnRefresh.addEventListener('click', async () => {
+  if (state.mode === 'chat') {
+    await pollBotChat({ forceScroll: false });
+    toast('Chat synced');
+    return;
+  }
+  await loadData({ forceRemote: true });
+  toast('Updated');
+});
+
+/* ---------------- Bot Chat (Live Two-Way Telegram Chat) ---------------- */
+let chatPollTimer = null;
+let chatPollInFlight = false;
+let chatIndexSyncTimer = null;
+
+function updateChatBadge() {
+  if (!els.chatBadge) return;
+  const n = state.chatUnread || 0;
+  els.chatBadge.textContent = n > 99 ? '99+' : String(n);
+  els.chatBadge.hidden = n <= 0;
+}
+
+function scheduleChatIndexSync() {
+  clearTimeout(chatIndexSyncTimer);
+  chatIndexSyncTimer = setTimeout(() => {
+    if (state.token && state.storageChatId) syncIndexBestEffort().catch(() => {});
+  }, 2500);
+}
+
+function parseTelegramMessageToChatEntry(msg, fallbackChatId = '') {
+  if (!msg || typeof msg !== 'object') return null;
+  const mid = Number(msg.message_id);
+  const cid = String(msg.chat?.id ?? fallbackChatId ?? '');
+  if (!Number.isInteger(mid) || mid <= 0 || !cid) return null;
+
+  // Ignore internal Drive index & multi-chunk binary part uploads in the chat feed.
+  const docName = String(msg.document?.file_name || '');
+  const caption = String(msg.caption || '');
+  if (docName === INDEX_FILE_NAME || caption === INDEX_CAPTION_MARKER) return null;
+  if (/\.part\d{4}\.bin$/i.test(docName)) return null;
+
+  let attachment = null;
+  if (msg.document?.file_id) {
+    attachment = {
+      kind: 'document',
+      file_id: String(msg.document.file_id),
+      file_name: docName || 'document',
+      file_size: Number(msg.document.file_size) || 0,
+      mime_type: String(msg.document.mime_type || 'application/octet-stream'),
+    };
+  } else if (Array.isArray(msg.photo) && msg.photo.length) {
+    const largest = msg.photo[msg.photo.length - 1];
+    attachment = {
+      kind: 'photo',
+      file_id: String(largest.file_id),
+      file_name: `photo_${mid}.jpg`,
+      file_size: Number(largest.file_size) || 0,
+      mime_type: 'image/jpeg',
+    };
+  } else if (msg.video?.file_id) {
+    attachment = {
+      kind: 'video',
+      file_id: String(msg.video.file_id),
+      file_name: String(msg.video.file_name || `video_${mid}.mp4`),
+      file_size: Number(msg.video.file_size) || 0,
+      mime_type: String(msg.video.mime_type || 'video/mp4'),
+    };
+  } else if (msg.audio?.file_id) {
+    attachment = {
+      kind: 'audio',
+      file_id: String(msg.audio.file_id),
+      file_name: String(msg.audio.file_name || msg.audio.title || `audio_${mid}.mp3`),
+      file_size: Number(msg.audio.file_size) || 0,
+      mime_type: String(msg.audio.mime_type || 'audio/mpeg'),
+    };
+  } else if (msg.voice?.file_id) {
+    attachment = {
+      kind: 'voice',
+      file_id: String(msg.voice.file_id),
+      file_name: `voice_${mid}.ogg`,
+      file_size: Number(msg.voice.file_size) || 0,
+      mime_type: String(msg.voice.mime_type || 'audio/ogg'),
+    };
+  } else if (msg.animation?.file_id) {
+    attachment = {
+      kind: 'video',
+      file_id: String(msg.animation.file_id),
+      file_name: String(msg.animation.file_name || `animation_${mid}.mp4`),
+      file_size: Number(msg.animation.file_size) || 0,
+      mime_type: String(msg.animation.mime_type || 'video/mp4'),
+    };
+  }
+
+  const text = String(msg.text || caption || (msg.sticker ? `${msg.sticker.emoji || '🏷️'} Sticker` : '')).trim();
+  if (!text && !attachment) return null;
+
+  const isFromBot = Boolean(msg.from?.is_bot && state.bot?.id && Number(msg.from.id) === Number(state.bot.id));
+  const senderName = isFromBot
+    ? (state.bot?.first_name || state.bot?.username || 'Bot')
+    : ([msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || (msg.from?.username ? `@${msg.from.username}` : 'Telegram'));
+
+  return {
+    message_id: mid,
+    chat_id: cid,
+    direction: isFromBot ? 'out' : 'in',
+    sender: senderName,
+    text,
+    date: Number(msg.date) ? Number(msg.date) * 1000 : Date.now(),
+    attachment,
+  };
+}
+
+function formatChatDay(ms) {
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(d, now)) return 'Today';
+  const yest = new Date(now); yest.setDate(now.getDate() - 1);
+  if (sameDay(d, yest)) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+}
+
+function formatChatTime(ms) {
+  try { return new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); }
+  catch (e) { return ''; }
+}
+
+function renderChatView({ forceScroll = false } = {}) {
+  if (!els.chatMessages) return;
+  const chatName = state.storageChatTitle || (state.bot?.username ? `@${state.bot.username}` : 'Bot Chat');
+  if (els.chatHeaderTitle) els.chatHeaderTitle.textContent = chatName;
+  if (els.chatHeaderAvatar) els.chatHeaderAvatar.textContent = (chatName.trim()[0] || 'B').toUpperCase();
+  if (els.chatHeaderSub) {
+    els.chatHeaderSub.textContent = state.bot?.username ? `@${state.bot.username} · Live sync` : 'Live sync with Telegram';
+  }
+  if (els.btnChatOpenTg && state.bot?.username) {
+    els.btnChatOpenTg.href = `https://t.me/${state.bot.username}`;
+  }
+
+  const box = els.chatMessages;
+  const wasNearBottom = forceScroll || (box.scrollHeight - box.scrollTop - box.clientHeight < 90);
+
+  const msgs = state.chatMessages.filter((m) => !state.storageChatId || String(m.chat_id) === String(state.storageChatId));
+  if (!msgs.length) {
+    box.innerHTML = `
+      <div class="mx-auto my-8 max-w-md rounded-2xl bg-white p-6 text-center shadow-sm ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
+        <p class="text-base font-medium">Start chatting with ${esc(chatName)}</p>
+        <p class="mt-1.5 text-xs leading-relaxed text-[#5f6368] dark:text-[#9aa0a6]">
+          Send a message or attachment below — it appears straight in your Telegram chat, and new replies you send from Telegram show up here live.
+        </p>
+        <p class="mt-2.5 text-[11px] text-[#80868b]">
+          Note: Telegram’s Bot API only delivers recent incoming messages (last 24h) and new messages going forward; messages sent here are saved in your Drive index.
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  let lastDay = '';
+  const html = [];
+  for (const m of msgs) {
+    const dayLabel = formatChatDay(m.date);
+    if (dayLabel !== lastDay) {
+      lastDay = dayLabel;
+      html.push(`<div class="py-2 text-center"><span class="rounded-full bg-black/5 px-3 py-1 text-[11px] font-medium text-[#5f6368] dark:bg-white/10 dark:text-[#9aa0a6]">${esc(dayLabel)}</span></div>`);
+    }
+    const isOut = m.direction === 'out';
+    const att = m.attachment;
+    const savedInDrive = att && state.files.some((f) => f.file_id === att.file_id);
+    const attHtml = att
+      ? `<div class="mt-1.5 flex items-center gap-2 rounded-xl ${isOut ? 'bg-white/15' : 'bg-black/[.04] dark:bg-white/[.06]'} p-2">
+          <button type="button" data-chat-open-att="${m.message_id}" class="flex min-w-0 flex-1 items-center gap-2 text-left">
+            ${fileSVG({ file_name: att.file_name, mime_type: att.mime_type }, 'size-8')}
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-xs font-medium">${esc(att.file_name)}</span>
+              <span class="block text-[10px] opacity-75">${esc(formatSize(att.file_size))} · Tap to open</span>
+            </span>
+          </button>
+          ${!isOut && !savedInDrive ? `<button type="button" data-chat-save-att="${m.message_id}" class="shrink-0 rounded-full bg-[#0b57d0] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0842a0]">Save</button>` : ''}
+          ${!isOut && savedInDrive ? '<span class="shrink-0 px-1.5 text-[10px] font-medium text-[#188038] dark:text-[#81c995]">Saved ✓</span>' : ''}
+        </div>`
+      : '';
+
+    const bubbleClass = isOut
+      ? 'bg-[#0b57d0] text-white rounded-2xl rounded-br-md dark:bg-[#004a77]'
+      : 'bg-white text-[#1f1f1f] ring-1 ring-black/5 rounded-2xl rounded-bl-md dark:bg-[#252629] dark:text-[#e3e3e3] dark:ring-white/10';
+
+    html.push(`
+      <div class="group flex ${isOut ? 'justify-end' : 'justify-start'}">
+        <div class="relative max-w-[85%] px-3.5 py-2.5 shadow-xs sm:max-w-[72%] ${bubbleClass}">
+          <div class="mb-0.5 flex items-center justify-between gap-3 text-[11px] ${isOut ? 'text-white/75' : 'text-[#5f6368] dark:text-[#9aa0a6]'}">
+            <span class="truncate font-medium">${esc(isOut ? 'Sent from app' : m.sender)}</span>
+            <button type="button" data-chat-del="${m.message_id}" class="opacity-60 transition hover:opacity-100" title="Delete message" aria-label="Delete message">✕</button>
+          </div>
+          ${m.text ? `<p class="whitespace-pre-wrap break-words text-sm leading-relaxed">${esc(m.text)}</p>` : ''}
+          ${attHtml}
+          <p class="mt-1 text-right text-[10px] ${isOut ? 'text-white/70' : 'text-[#80868b]'}">${esc(formatChatTime(m.date))}</p>
+        </div>
+      </div>
+    `);
+  }
+  box.innerHTML = html.join('');
+  if (wasNearBottom) {
+    requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+  }
+}
+
+async function pollBotChat({ silent = true, forceScroll = false } = {}) {
+  if (!state.token || !state.storageChatId || chatPollInFlight) return;
+  chatPollInFlight = true;
+  try {
+    const params = {
+      limit: 100,
+      allowed_updates: JSON.stringify(['message', 'edited_message']),
+    };
+    if (state.chatUpdateOffset > 0) params.offset = state.chatUpdateOffset;
+
+    const json = await tgCall('getUpdates', { params, maxAttempts: 1 });
+    if (!json.ok || !Array.isArray(json.result)) return;
+
+    const updates = json.result;
+    // Advance offset only when queue is large so multi-device Step 2 chat discovery stays intact.
+    if (updates.length >= 80) {
+      const maxId = updates.reduce((m, u) => Math.max(m, Number(u.update_id) || 0), 0);
+      if (maxId > 0) state.chatUpdateOffset = maxId + 1;
+    }
+
+    const existingIds = new Set(state.chatMessages.map((m) => m.message_id));
+    const existingById = new Map(state.chatMessages.map((m) => [m.message_id, m]));
+    let changed = false;
+    let newIncoming = 0;
+
+    for (const u of updates) {
+      const rawMsg = u.message || u.edited_message;
+      if (!rawMsg || String(rawMsg.chat?.id) !== String(state.storageChatId)) continue;
+      const entry = parseTelegramMessageToChatEntry(rawMsg, state.storageChatId);
+      if (!entry) continue;
+      const prev = existingById.get(entry.message_id);
+      if (!prev) {
+        existingById.set(entry.message_id, entry);
+        changed = true;
+        if (entry.direction === 'in') newIncoming++;
+      } else if (prev.text !== entry.text) {
+        existingById.set(entry.message_id, { ...prev, text: entry.text });
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      state.chatMessages = [...existingById.values()]
+        .sort((a, b) => (a.date - b.date) || (a.message_id - b.message_id))
+        .slice(-CHAT_MAX_MESSAGES);
+      await writeDriveCache();
+      scheduleChatIndexSync();
+      if (state.mode === 'chat') {
+        state.chatUnread = 0;
+        renderChatView({ forceScroll });
+      } else if (newIncoming > 0 && existingIds.size > 0) {
+        state.chatUnread = (state.chatUnread || 0) + newIncoming;
+        updateChatBadge();
+      }
+    } else if (state.mode === 'chat' && forceScroll) {
+      renderChatView({ forceScroll: true });
+    }
+  } finally {
+    chatPollInFlight = false;
+  }
+}
+
+function startChatPolling() {
+  stopChatPolling();
+  chatPollTimer = setInterval(() => {
+    if (state.mode === 'chat' && document.visibilityState === 'visible') {
+      pollBotChat({ silent: true });
+    }
+  }, 3500);
+}
+
+function stopChatPolling() {
+  if (chatPollTimer) { clearInterval(chatPollTimer); chatPollTimer = null; }
+}
+
+async function sendChatTextMessage(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || !state.storageChatId) return;
+  els.btnChatSend.disabled = true;
+  try {
+    const res = await tgCall('sendMessage', {
+      jsonBody: { chat_id: state.storageChatId, text },
+      maxAttempts: 3,
+    });
+    if (!res.ok || !res.result) {
+      toast(res.error || 'Could not send message.', 6000);
+      return;
+    }
+    const r = res.result;
+    const entry = {
+      message_id: Number(r.message_id),
+      chat_id: String(state.storageChatId),
+      direction: 'out',
+      sender: state.bot?.first_name || state.bot?.username || 'Bot',
+      text,
+      date: Number(r.date) ? Number(r.date) * 1000 : Date.now(),
+      attachment: null,
+    };
+    state.chatMessages = normalizeChatMessages([...state.chatMessages, entry], state.storageChatId);
+    els.chatInput.value = '';
+    els.chatInput.style.height = 'auto';
+    renderChatView({ forceScroll: true });
+    await writeDriveCache();
+    scheduleChatIndexSync();
+  } finally {
+    els.btnChatSend.disabled = false;
+    els.chatInput.focus();
+  }
+}
+
+async function sendChatAttachmentFile(file) {
+  if (!file || !state.storageChatId) return;
+  if (file.size === 0) { toast("Empty files aren't supported."); return; }
+  if (file.size > CHUNK_SIZE) {
+    toast('Files over 18 MiB should be uploaded via My Drive (New → Upload files).', 6000);
+    return;
+  }
+  const caption = els.chatInput.value.trim();
+  els.btnChatAttach.disabled = true;
+  els.btnChatSend.disabled = true;
+  toast(`Sending ${file.name}…`, 2500);
+  try {
+    const res = await tgUploadDocument({
+      chatId: state.storageChatId,
+      blob: file,
+      fileName: cleanFileName(file.name) || 'file',
+      caption: caption || '',
+      maxAttempts: 3,
+    });
+    if (!res.ok || !res.result) {
+      toast(res.error || 'Could not send attachment.', 6000);
+      return;
+    }
+    const r = res.result;
+    const extracted =
+      r.document || r.video || r.audio || r.animation || r.voice ||
+      (Array.isArray(r.photo) && r.photo.length ? r.photo[r.photo.length - 1] : null);
+    const entry = {
+      message_id: Number(r.message_id),
+      chat_id: String(state.storageChatId),
+      direction: 'out',
+      sender: state.bot?.first_name || state.bot?.username || 'Bot',
+      text: caption,
+      date: Number(r.date) ? Number(r.date) * 1000 : Date.now(),
+      attachment: extracted?.file_id
+        ? {
+            kind: (file.type || '').startsWith('image/') ? 'photo' : 'document',
+            file_id: String(extracted.file_id),
+            file_name: cleanFileName(file.name) || 'attachment',
+            file_size: Number(extracted.file_size) || file.size,
+            mime_type: file.type || 'application/octet-stream',
+          }
+        : null,
+    };
+    state.chatMessages = normalizeChatMessages([...state.chatMessages, entry], state.storageChatId);
+    if (caption) {
+      els.chatInput.value = '';
+      els.chatInput.style.height = 'auto';
+    }
+    renderChatView({ forceScroll: true });
+    await writeDriveCache();
+    scheduleChatIndexSync();
+  } finally {
+    els.btnChatAttach.disabled = false;
+    els.btnChatSend.disabled = false;
+  }
+}
+
+els.chatForm?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  sendChatTextMessage(els.chatInput.value);
+});
+els.chatInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendChatTextMessage(els.chatInput.value);
+  }
+});
+els.chatInput?.addEventListener('input', () => {
+  els.chatInput.style.height = 'auto';
+  els.chatInput.style.height = `${Math.min(els.chatInput.scrollHeight, 128)}px`;
+});
+els.btnChatAttach?.addEventListener('click', () => els.chatFileInput?.click());
+els.chatFileInput?.addEventListener('change', () => {
+  const f = els.chatFileInput.files?.[0];
+  els.chatFileInput.value = '';
+  if (f) sendChatAttachmentFile(f);
+});
+els.btnChatSync?.addEventListener('click', async () => {
+  setBusy(els.btnChatSync, true, 'Syncing…');
+  try { await pollBotChat({ forceScroll: false }); toast('Chat synced'); }
+  finally { setBusy(els.btnChatSync, false); }
+});
+els.chatMessages?.addEventListener('click', async (e) => {
+  const openBtn = e.target.closest('[data-chat-open-att]');
+  if (openBtn) {
+    const mid = Number(openBtn.dataset.chatOpenAtt);
+    const msg = state.chatMessages.find((m) => m.message_id === mid);
+    if (!msg?.attachment?.file_id) return;
+    const pseudoFile = {
+      id: `chat-${mid}`,
+      file_name: msg.attachment.file_name,
+      file_size: msg.attachment.file_size,
+      mime_type: msg.attachment.mime_type,
+      file_id: msg.attachment.file_id,
+      message_id: mid,
+      chat_id: msg.chat_id,
+      chunk_count: 0,
+      chunk_manifest: null,
+    };
+    if (isPreviewable(pseudoFile)) openPreview(pseudoFile, { cacheKey: `chat:${mid}` });
+    else downloadFile(pseudoFile);
+    return;
+  }
+  const saveBtn = e.target.closest('[data-chat-save-att]');
+  if (saveBtn) {
+    const mid = Number(saveBtn.dataset.chatSaveAtt);
+    const msg = state.chatMessages.find((m) => m.message_id === mid);
+    if (!msg?.attachment?.file_id) return;
+    state.files.unshift({
+      id: makeId(),
+      file_name: cleanFileName(msg.attachment.file_name) || `telegram_${mid}`,
+      folder_path: '',
+      file_id: msg.attachment.file_id,
+      file_size: Number(msg.attachment.file_size) || 0,
+      mime_type: msg.attachment.mime_type || 'application/octet-stream',
+      message_id: mid,
+      chat_id: String(msg.chat_id || state.storageChatId || ''),
+      uploaded_at: new Date(msg.date || Date.now()).toISOString(),
+      chunk_count: 0,
+      chunk_manifest: null,
+    });
+    renderChatView();
+    renderNav();
+    await syncIndexBestEffort();
+    toast(`Saved “${msg.attachment.file_name}” to My Drive`);
+    return;
+  }
+  const delBtn = e.target.closest('[data-chat-del]');
+  if (delBtn) {
+    const mid = Number(delBtn.dataset.chatDel);
+    const msg = state.chatMessages.find((m) => m.message_id === mid);
+    if (!msg) return;
+    state.chatMessages = state.chatMessages.filter((m) => m.message_id !== mid);
+    renderChatView();
+    const stillUsedByDrive = state.files.some((f) => Number(f.message_id) === mid);
+    await Promise.all([
+      stillUsedByDrive ? Promise.resolve() : deleteTelegramMessageIds(msg.chat_id || state.storageChatId, [mid]),
+      writeDriveCache(),
+    ]);
+    scheduleChatIndexSync();
+    toast('Message deleted');
+  }
+});
 
 /* View toggle */
 function setView(view, save = true) {
@@ -3232,6 +3757,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('./service-wo
       state.storageChatTitle = state.storageChatTitle || cached.storageChatTitle || null;
       state.files = Array.isArray(cached.files) ? cached.files : [];
       setFolderRecords(cached.folders || []);
+      state.chatMessages = Array.isArray(cached.chatMessages) ? normalizeChatMessages(cached.chatMessages, state.storageChatId || '') : [];
       state.indexMessageId = cached.indexMessageId || null;
       state.indexFileId = cached.indexFileId || null;
       state.indexUpdatedAt = cached.indexUpdatedAt || null;
