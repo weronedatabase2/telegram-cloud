@@ -20,6 +20,13 @@ const els = {
   btnOpenSidebar: $('btn-open-sidebar'), btnSidebarClose: $('btn-sidebar-close'),
   btnNew: $('btn-new'), navDrive: $('nav-drive'), navShared: $('nav-shared'), sharedBadge: $('shared-badge'),
   navRecent: $('nav-recent'), navChat: $('nav-chat'), chatBadge: $('chat-badge'),
+  navApprovalsPending: $('nav-approvals-pending'), badgeApprovalsPending: $('badge-approvals-pending'),
+  navApprovalsGiven: $('nav-approvals-given'),
+  navApprovalsReceived: $('nav-approvals-received'), badgeApprovalsReceived: $('badge-approvals-received'),
+  hamburgerBadge: $('hamburger-badge'), mMenuBadge: $('m-menu-badge'),
+  approvalsSection: $('approvals-section'), tabApprovalsPending: $('tab-approvals-pending'),
+  tabApprovalsGiven: $('tab-approvals-given'), tabApprovalsReceived: $('tab-approvals-received'),
+  approvalsActions: $('approvals-actions'), approvalsList: $('approvals-list'),
   folderTree: $('folder-tree'), storageSummary: $('storage-summary'), sidebarChat: $('sidebar-chat'),
   btnLogout: $('btn-logout'), btnAccount: $('btn-account'),
   searchInput: $('search-input'), btnClearSearch: $('btn-clear-search'),
@@ -115,7 +122,7 @@ const state = {
   pendingShareId: null,
   activeShare: null,
   currentPath: '',
-  mode: 'drive', // 'drive' | 'shared' | 'recent' | 'chat'
+  mode: 'drive', // 'drive' | 'shared' | 'recent' | 'chat' | 'approvals-pending' | 'approvals-given' | 'approvals-received'
   query: '',
   view: 'grid',
   appActive: false,
@@ -1061,17 +1068,85 @@ async function unlinkVerifiedHandle() {
 
 els.btnVerifyHandle.addEventListener('click', () => openVerifyModal());
 
+let newApprovalKeysOnVisit = new Set();
+
+function approvalSeenStorageKey() {
+  return `tg-seen-approvals-${state.tokenHash || 'default'}`;
+}
+function approvalSeenId(share) {
+  return `${share.id}:${share.approved_at || share.created_at || ''}`;
+}
+function readSeenApprovals() {
+  try {
+    const raw = localStorage.getItem(approvalSeenStorageKey());
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch (e) {
+    return new Set();
+  }
+}
+function writeSeenApprovals(set) {
+  try {
+    localStorage.setItem(approvalSeenStorageKey(), JSON.stringify([...set].slice(-500)));
+  } catch (e) {}
+}
+function getReceivedApprovals() {
+  return state.sharedInbox
+    .filter((s) => s.access === 'invite')
+    .sort((a, b) => String(b.approved_at || b.created_at || '').localeCompare(String(a.approved_at || a.created_at || '')));
+}
+function countNewReceivedApprovals() {
+  const seen = readSeenApprovals();
+  return getReceivedApprovals().filter((s) => !seen.has(approvalSeenId(s))).length;
+}
+function markReceivedApprovalsSeen() {
+  const received = getReceivedApprovals();
+  const seen = readSeenApprovals();
+  const newlySeen = new Set();
+  for (const s of received) {
+    const key = approvalSeenId(s);
+    if (!seen.has(key)) {
+      newlySeen.add(key);
+      seen.add(key);
+    }
+  }
+  if (newlySeen.size) {
+    newApprovalKeysOnVisit = newlySeen;
+    writeSeenApprovals(seen);
+  }
+  updateSharedBadge();
+}
+
 function countPendingShareApprovals() {
   return state.sharedMine.reduce((sum, s) => sum + (Array.isArray(s.pending_requests) ? s.pending_requests.length : 0), 0);
 }
 
+function setBadge(el, count) {
+  if (!el) return;
+  el.textContent = count > 99 ? '99+' : String(count);
+  el.hidden = count <= 0;
+}
+
 function updateSharedBadge() {
   const pending = countPendingShareApprovals();
-  const n = state.sharedInbox.length + pending;
-  els.sharedBadge.textContent = n > 99 ? '99+' : String(n);
-  els.sharedBadge.hidden = n === 0;
+  const newReceived = countNewReceivedApprovals();
+  const totalMenuAlerts = pending + newReceived;
+  const sharedTotal = state.sharedInbox.length + pending;
+
+  setBadge(els.sharedBadge, sharedTotal);
+  setBadge(els.badgeApprovalsPending, pending);
+  setBadge(els.badgeApprovalsReceived, newReceived);
+  setBadge(els.hamburgerBadge, totalMenuAlerts);
+  setBadge(els.mMenuBadge, totalMenuAlerts);
+
   if (els.tabSharedMine) {
     els.tabSharedMine.textContent = pending > 0 ? `Shared by me (${pending})` : 'Shared by me';
+  }
+  if (els.tabApprovalsPending) {
+    els.tabApprovalsPending.textContent = pending > 0 ? `Pending (${pending})` : 'Pending';
+  }
+  if (els.tabApprovalsReceived) {
+    els.tabApprovalsReceived.textContent = newReceived > 0 ? `Received (${newReceived} new)` : 'Received';
   }
 }
 
@@ -1282,6 +1357,7 @@ async function loadData({ forceRemote = false } = {}) {
   els.loading.hidden = false;
   els.content.hidden = true;
   els.sharedSection.hidden = true;
+  if (els.approvalsSection) els.approvalsSection.hidden = true;
   if (els.chatSection) els.chatSection.hidden = true;
   try {
     const tasks = [fetchSharedLists(), pollBotChat({ silent: true })];
@@ -1994,6 +2070,7 @@ async function handleInviteAdminClick(e) {
       updateSharedBadge();
       if (shareModalFileObj) renderExistingSharesForFile(shareModalFileObj.id);
       if (state.mode === 'shared') renderSharedView();
+      if (state.mode.startsWith('approvals-')) renderApprovalsView();
       toast(action === 'approve' ? `Approved @${username || 'user'}` : `Removed @${username || 'user'}`);
     } else {
       actBtn.disabled = false;
@@ -2016,6 +2093,7 @@ async function handleInviteAdminClick(e) {
       updateSharedBadge();
       if (shareModalFileObj) renderExistingSharesForFile(shareModalFileObj.id);
       if (state.mode === 'shared') renderSharedView();
+      if (state.mode.startsWith('approvals-')) renderApprovalsView();
       toast(requireApproval ? 'Approval now required for new invitees' : 'Approval not needed — anyone with link auto-approved');
     } else {
       toggleBtn.disabled = false;
@@ -2337,10 +2415,16 @@ function renderNav() {
   const isShared = state.mode === 'shared' && !state.query;
   const isRecent = state.mode === 'recent' && !state.query;
   const isChat = state.mode === 'chat' && !state.query;
+  const isAppPending = state.mode === 'approvals-pending' && !state.query;
+  const isAppGiven = state.mode === 'approvals-given' && !state.query;
+  const isAppReceived = state.mode === 'approvals-received' && !state.query;
   els.navDrive.classList.toggle('is-active', isDrive);
   els.navShared.classList.toggle('is-active', isShared);
   els.navRecent.classList.toggle('is-active', isRecent);
   els.navChat?.classList.toggle('is-active', isChat);
+  els.navApprovalsPending?.classList.toggle('is-active', isAppPending);
+  els.navApprovalsGiven?.classList.toggle('is-active', isAppGiven);
+  els.navApprovalsReceived?.classList.toggle('is-active', isAppReceived);
   els.mNavDrive.classList.toggle('is-active', isDrive);
   els.mNavShared.classList.toggle('is-active', isShared);
   els.mNavRecent.classList.toggle('is-active', isRecent);
@@ -2368,6 +2452,9 @@ function renderBreadcrumb() {
   if (state.mode === 'shared') { els.breadcrumb.innerHTML = '<span>Shared</span>'; return; }
   if (state.mode === 'recent') { els.breadcrumb.innerHTML = '<span>Recent</span>'; return; }
   if (state.mode === 'chat') { els.breadcrumb.innerHTML = '<span>Bot Chat</span>'; return; }
+  if (state.mode === 'approvals-pending') { els.breadcrumb.innerHTML = '<span>Pending approvals</span>'; return; }
+  if (state.mode === 'approvals-given') { els.breadcrumb.innerHTML = '<span>Approvals given</span>'; return; }
+  if (state.mode === 'approvals-received') { els.breadcrumb.innerHTML = '<span>Approvals received</span>'; return; }
   const parts = state.currentPath ? state.currentPath.split('/') : [];
   let html = `<button type="button" class="max-w-[8rem] truncate rounded-lg px-1 hover:bg-black/5 dark:hover:bg-white/10 ${parts.length ? 'opacity-70 max-sm:hidden' : ''}" data-crumb="">My Drive</button>`;
   parts.forEach((part, i) => {
@@ -2549,10 +2636,12 @@ function renderItemGrid(items, container) {
 function renderContent() {
   const showShared = state.mode === 'shared' && !state.query;
   const showChat = state.mode === 'chat' && !state.query;
+  const showApprovals = state.mode.startsWith('approvals-') && !state.query;
   els.sharedSection.hidden = !showShared;
   if (els.chatSection) els.chatSection.hidden = !showChat;
-  els.content.hidden = showShared || showChat;
-  els.layoutToggle.hidden = showShared || showChat;
+  if (els.approvalsSection) els.approvalsSection.hidden = !showApprovals;
+  els.content.hidden = showShared || showChat || showApprovals;
+  els.layoutToggle.hidden = showShared || showChat || showApprovals;
   if (showShared) {
     renderSharedView();
     els.btnClearSearch.hidden = true;
@@ -2560,6 +2649,11 @@ function renderContent() {
   }
   if (showChat) {
     renderChatView();
+    els.btnClearSearch.hidden = true;
+    return;
+  }
+  if (showApprovals) {
+    renderApprovalsView();
     els.btnClearSearch.hidden = true;
     return;
   }
@@ -2597,6 +2691,21 @@ async function goChat() {
   startChatPolling();
   await pollBotChat({ forceScroll: true });
 }
+async function goApprovals(tab = 'pending') {
+  stopChatPolling();
+  state.mode = `approvals-${tab}`;
+  state.query = '';
+  els.searchInput.value = '';
+  if (tab !== 'received') newApprovalKeysOnVisit = new Set();
+  closeSidebar();
+  renderAll();
+  window.scrollTo({ top: 0 });
+  await fetchSharedLists();
+  if (tab === 'received' && state.mode === 'approvals-received') {
+    markReceivedApprovalsSeen();
+  }
+  if (state.mode === `approvals-${tab}`) renderApprovalsView();
+}
 els.navDrive.addEventListener('click', () => goDrive(''));
 els.mNavDrive.addEventListener('click', () => goDrive(''));
 els.navShared.addEventListener('click', goShared);
@@ -2604,6 +2713,295 @@ els.mNavShared.addEventListener('click', goShared);
 els.navRecent.addEventListener('click', goRecent);
 els.mNavRecent.addEventListener('click', goRecent);
 els.navChat?.addEventListener('click', goChat);
+els.navApprovalsPending?.addEventListener('click', () => goApprovals('pending'));
+els.navApprovalsGiven?.addEventListener('click', () => goApprovals('given'));
+els.navApprovalsReceived?.addEventListener('click', () => goApprovals('received'));
+els.tabApprovalsPending?.addEventListener('click', () => goApprovals('pending'));
+els.tabApprovalsGiven?.addEventListener('click', () => goApprovals('given'));
+els.tabApprovalsReceived?.addEventListener('click', () => goApprovals('received'));
+
+/* ---------------- Dedicated Approvals Pages ---------------- */
+function renderApprovalsView() {
+  if (!els.approvalsList) return;
+  const isPending = state.mode === 'approvals-pending';
+  const isGiven = state.mode === 'approvals-given';
+  const isReceived = state.mode === 'approvals-received';
+
+  els.tabApprovalsPending?.classList.toggle('is-active', isPending);
+  els.tabApprovalsPending?.setAttribute('aria-selected', String(isPending));
+  els.tabApprovalsGiven?.classList.toggle('is-active', isGiven);
+  els.tabApprovalsGiven?.setAttribute('aria-selected', String(isGiven));
+  els.tabApprovalsReceived?.classList.toggle('is-active', isReceived);
+  els.tabApprovalsReceived?.setAttribute('aria-selected', String(isReceived));
+  if (els.approvalsActions) els.approvalsActions.innerHTML = '';
+
+  if (isPending) {
+    const rows = [];
+    for (const share of state.sharedMine) {
+      if (share.access !== 'invite' || !Array.isArray(share.pending_requests)) continue;
+      for (const req of share.pending_requests) {
+        rows.push({ share, req });
+      }
+    }
+    rows.sort((a, b) => String(b.req.requested_at || '').localeCompare(String(a.req.requested_at || '')));
+
+    if (rows.length >= 2 && els.approvalsActions) {
+      els.approvalsActions.innerHTML = '<button type="button" id="btn-approve-all" class="rounded-full bg-[#188038] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#137333]">Approve all</button>';
+    }
+
+    if (!rows.length) {
+      els.approvalsList.innerHTML = `
+        <div class="grid place-items-center rounded-2xl bg-white px-6 py-16 text-center ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
+          <p class="text-lg font-medium">No pending approvals</p>
+          <p class="mt-1 max-w-sm text-sm text-[#5f6368] dark:text-[#9aa0a6]">When someone requests access to one of your invite links, you can approve or deny them right here.</p>
+        </div>`;
+      return;
+    }
+
+    els.approvalsList.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
+      ${rows.map(({ share, req }) => {
+        const meta = share.meta || {};
+        return `
+          <div class="flex flex-wrap items-center gap-3 px-4 py-3.5 sm:flex-nowrap">
+            <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(share.id)}" data-share-list="mine">
+              ${fileSVG(meta, 'size-9')}
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">
+                  <strong class="text-[#b06000] dark:text-[#fdd663]">@${esc(req.username || 'user')}</strong> requested access${req.requested_at ? ` · ${esc(formatDate(req.requested_at))}` : ''} · ${esc(formatSize(meta.file_size))}
+                </span>
+              </span>
+            </button>
+            <div class="flex shrink-0 items-center gap-2">
+              <button type="button" data-invite-act="approve" data-share-id="${esc(share.id)}" data-req-hash="${esc(req.hash)}" data-req-user="${esc(req.username || '')}" class="h-9 rounded-full bg-[#188038] px-4 text-xs font-medium text-white hover:bg-[#137333]">Approve</button>
+              <button type="button" data-invite-act="deny" data-share-id="${esc(share.id)}" data-req-hash="${esc(req.hash)}" data-req-user="${esc(req.username || '')}" class="h-9 rounded-full bg-black/5 px-3.5 text-xs font-medium text-[#b3261e] hover:bg-black/10 dark:bg-white/10 dark:text-[#f2b8b5]">Deny</button>
+            </div>
+          </div>`;
+      }).join('')}
+    </div>`;
+    return;
+  }
+
+  if (isGiven) {
+    const inviteShares = state.sharedMine.filter((s) => s.access === 'invite');
+    const approvedRows = [];
+    for (const share of inviteShares) {
+      for (const u of (share.approved_users || [])) {
+        approvedRows.push({ share, user: u });
+      }
+    }
+    approvedRows.sort((a, b) => String(b.user.approved_at || '').localeCompare(String(a.user.approved_at || '')));
+
+    if (!approvedRows.length && !inviteShares.length) {
+      els.approvalsList.innerHTML = `
+        <div class="grid place-items-center rounded-2xl bg-white px-6 py-16 text-center ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
+          <p class="text-lg font-medium">No approvals given yet</p>
+          <p class="mt-1 max-w-sm text-sm text-[#5f6368] dark:text-[#9aa0a6]">Create an Invite link from any file’s ⋮ Share menu. People you approve (or auto-approve) will appear here so you can manage or revoke access anytime.</p>
+        </div>`;
+      return;
+    }
+
+    const sections = [];
+    if (approvedRows.length) {
+      sections.push(`
+        <div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
+          ${approvedRows.map(({ share, user }) => {
+            const meta = share.meta || {};
+            const modeText = share.require_approval === false ? 'Auto-approved' : 'Approved';
+            return `
+              <div class="flex flex-wrap items-center gap-3 px-4 py-3.5 sm:flex-nowrap">
+                <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(share.id)}" data-share-list="mine">
+                  ${fileSVG(meta, 'size-9')}
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                    <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">
+                      <strong class="text-[#137333] dark:text-[#81c995]">@${esc(user.username || 'user')}</strong> · ${modeText}${user.approved_at ? ` · ${esc(formatDate(user.approved_at))}` : ''} · ${esc(formatExpiry(share.expires_at))}
+                    </span>
+                  </span>
+                </button>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <button type="button" data-copy-share-row="${esc(share.id)}" class="viewer-chip">Copy link</button>
+                  <button type="button" data-invite-act="deny" data-share-id="${esc(share.id)}" data-req-hash="${esc(user.hash)}" data-req-user="${esc(user.username || '')}" class="viewer-chip !text-[#b3261e] dark:!text-[#f2b8b5]">Revoke access</button>
+                </div>
+              </div>`;
+          }).join('')}
+        </div>`);
+    } else {
+      sections.push(`
+        <div class="rounded-2xl bg-white px-6 py-8 text-center text-sm text-[#5f6368] ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:text-[#9aa0a6] dark:ring-white/10">
+          No one has been approved on your active invite links yet.
+        </div>`);
+    }
+
+    if (inviteShares.length) {
+      sections.push(`
+        <div class="mt-5">
+          <h3 class="mb-2 px-1 text-xs font-medium uppercase tracking-wider text-[#80868b]">Active invite links (${inviteShares.length})</h3>
+          <div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
+            ${inviteShares.map((s) => {
+              const meta = s.meta || {};
+              return `
+                <div class="px-4 py-3">
+                  <div class="flex flex-wrap items-center gap-3 sm:flex-nowrap">
+                    <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="mine">
+                      ${fileSVG(meta, 'size-8')}
+                      <span class="min-w-0 flex-1">
+                        <span class="block truncate text-sm font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                        <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">${esc(describeShareAccess(s))} · ${esc(formatExpiry(s.expires_at))}</span>
+                      </span>
+                    </button>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-copy-share-row="${esc(s.id)}" class="viewer-chip">Copy link</button>
+                      <button type="button" data-revoke-share-row="${esc(s.id)}" class="viewer-chip !text-[#b3261e] dark:!text-[#f2b8b5]">Revoke</button>
+                    </div>
+                  </div>
+                  ${renderInviteApprovalBlock(s)}
+                </div>`;
+            }).join('')}
+          </div>
+        </div>`);
+    }
+    els.approvalsList.innerHTML = sections.join('');
+    return;
+  }
+
+  // Approvals received
+  const received = getReceivedApprovals();
+  if (!received.length) {
+    els.approvalsList.innerHTML = `
+      <div class="grid place-items-center rounded-2xl bg-white px-6 py-16 text-center ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10">
+        <p class="text-lg font-medium">No approvals received yet</p>
+        <p class="mt-1 max-w-sm text-sm text-[#5f6368] dark:text-[#9aa0a6]">Invite links that owners approve for you (or auto-approved invites you opened) will appear here.</p>
+      </div>`;
+    return;
+  }
+
+  els.approvalsList.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
+    ${received.map((s) => {
+      const meta = s.meta || {};
+      const isNew = newApprovalKeysOnVisit.has(approvalSeenId(s));
+      const when = s.approved_at || s.created_at;
+      const modeLabel = s.require_approval === false ? 'Auto-approved' : 'Approved';
+      return `
+        <div class="file-row flex flex-wrap items-center gap-3 px-4 py-3.5 sm:flex-nowrap">
+          <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="inbox">
+            ${fileSVG(meta, 'size-9')}
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center gap-2">
+                <span class="truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                ${isNew ? '<span class="shrink-0 rounded-full bg-[#188038] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">New</span>' : ''}
+              </span>
+              <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">
+                ${modeLabel} by <strong>@${esc(s.owner_username || 'owner')}</strong> · ${esc(formatSize(meta.file_size))}${when ? ` · ${esc(formatDate(when))}` : ''}
+              </span>
+            </span>
+          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
+            <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>
+          </div>
+        </div>`;
+    }).join('')}
+  </div>`;
+}
+
+els.approvalsActions?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('#btn-approve-all');
+  if (!btn) return;
+  setBusy(btn, true, 'Approving…');
+  try {
+    const pendingItems = [];
+    for (const s of state.sharedMine) {
+      if (s.access === 'invite' && Array.isArray(s.pending_requests)) {
+        for (const r of s.pending_requests) pendingItems.push({ shareId: s.id, req: r });
+      }
+    }
+    await Promise.all(pendingItems.map(({ shareId, req }) =>
+      workerJson(`/share/${encodeURIComponent(shareId)}/approve`, {
+        method: 'POST',
+        jsonBody: { requester_hash: req.hash, action: 'approve', username: req.username || '' },
+      })
+    ));
+    await fetchSharedLists();
+    renderApprovalsView();
+    toast(`Approved ${pendingItems.length} request${pendingItems.length === 1 ? '' : 's'}`);
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+els.approvalsList?.addEventListener('click', async (e) => {
+  if (await handleInviteAdminClick(e)) return;
+  const openBtn = e.target.closest('[data-open-share]');
+  if (openBtn) {
+    const src = openBtn.dataset.shareList === 'mine' ? state.sharedMine : state.sharedInbox;
+    const share = src.find((s) => s.id === openBtn.dataset.openShare);
+    if (!share) return;
+    if (isPreviewable(share.meta || {})) {
+      openPreview(share.meta, {
+        cacheKey: `share:${share.id}`,
+        blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
+        streamUrlFetcher: () => createShareStreamUrl(share),
+        onDownload: () => downloadSharedFile(share),
+      });
+    } else {
+      downloadSharedFile(share);
+    }
+    return;
+  }
+  const saveBtn = e.target.closest('[data-save-share]');
+  if (saveBtn) {
+    const share = state.sharedInbox.find((s) => s.id === saveBtn.dataset.saveShare);
+    if (share) await saveSharedToMyDrive(share, saveBtn);
+    return;
+  }
+  const dlBtn = e.target.closest('[data-dl-share]');
+  if (dlBtn) {
+    const share = state.sharedInbox.find((s) => s.id === dlBtn.dataset.dlShare);
+    if (share) downloadSharedFile(share);
+    return;
+  }
+  const copyBtn = e.target.closest('[data-copy-share-row]');
+  if (copyBtn) {
+    copyText(shareUrlFor(copyBtn.dataset.copyShareRow), 'Invite link copied');
+    return;
+  }
+  const revBtn = e.target.closest('[data-revoke-share-row]');
+  if (revBtn) {
+    const id = revBtn.dataset.revokeShareRow;
+    revBtn.disabled = true;
+    const res = await workerJson(`/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      state.sharedMine = state.sharedMine.filter((s) => s.id !== id);
+      updateSharedBadge();
+      renderApprovalsView();
+      toast('Invite link revoked');
+    } else {
+      revBtn.disabled = false;
+      toast(res.error || 'Could not revoke link.');
+    }
+  }
+});
+
+// Background polling for live pending approvals & newly received approval badges
+setInterval(async () => {
+  if (!state.appActive || !state.token || document.visibilityState !== 'visible') return;
+  await fetchSharedLists();
+  if (state.mode === 'shared') renderSharedView();
+  else if (state.mode.startsWith('approvals-')) {
+    if (state.mode === 'approvals-received') markReceivedApprovalsSeen();
+    renderApprovalsView();
+  }
+}, 30000);
+document.addEventListener('visibilitychange', async () => {
+  if (!state.appActive || !state.token || document.visibilityState !== 'visible') return;
+  await fetchSharedLists();
+  if (state.mode === 'shared') renderSharedView();
+  else if (state.mode.startsWith('approvals-')) {
+    if (state.mode === 'approvals-received') markReceivedApprovalsSeen();
+    renderApprovalsView();
+  }
+});
 els.btnBack.addEventListener('click', () => goDrive(parentPath(state.currentPath)));
 els.breadcrumb.addEventListener('click', (e) => { const b = e.target.closest('[data-crumb]'); if (b) goDrive(b.dataset.crumb || ''); });
 els.folderTree.addEventListener('click', (e) => { const b = e.target.closest('[data-tree-folder]'); if (b) goDrive(b.dataset.treeFolder); });
@@ -2618,6 +3016,13 @@ els.btnRefresh.addEventListener('click', async () => {
   if (state.mode === 'chat') {
     await pollBotChat({ forceScroll: false });
     toast('Chat synced');
+    return;
+  }
+  if (state.mode.startsWith('approvals-')) {
+    await fetchSharedLists();
+    if (state.mode === 'approvals-received') markReceivedApprovalsSeen();
+    renderApprovalsView();
+    toast('Approvals updated');
     return;
   }
   await loadData({ forceRemote: true });

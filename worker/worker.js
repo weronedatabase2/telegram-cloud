@@ -46,7 +46,7 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.6.0';
+const VERSION = '2.6.1';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -2232,14 +2232,27 @@ async function handleSharesInbox(request, env, corsHeaders) {
       const isRestrictedMatch = rec.access === 'restricted' &&
         Array.isArray(rec.allowed_users) && rec.allowed_users.includes(handle);
       let isInviteMatch = false;
+      let myApprovedAt = null;
       if (rec.access === 'invite') {
-        const inList = Array.isArray(rec.approved_users) && rec.approved_users.some((a) => a.hash === caller.hash);
-        const marker = inList ? true : Boolean(await kvHasUncachedPrefix(env.SHARES_KV, `share_approved:${rec.id}:${caller.hash}`));
-        isInviteMatch = marker;
+        const matched = Array.isArray(rec.approved_users) ? rec.approved_users.find((a) => a.hash === caller.hash) : null;
+        if (matched) {
+          isInviteMatch = true;
+          myApprovedAt = matched.approved_at || null;
+        } else {
+          const marker = await kvHasUncachedPrefix(env.SHARES_KV, `share_approved:${rec.id}:${caller.hash}`);
+          if (marker) {
+            isInviteMatch = true;
+            myApprovedAt = marker.metadata?.approved_at || null;
+          }
+        }
       }
       if (isRestrictedMatch || isInviteMatch) {
         liveIds.push(ids[i]);
-        if (!liveMap.has(rec.id)) liveMap.set(rec.id, publicShareView(rec, rec.owner_hash === caller.hash));
+        if (!liveMap.has(rec.id)) {
+          const view = publicShareView(rec, rec.owner_hash === caller.hash);
+          if (myApprovedAt) view.approved_at = myApprovedAt;
+          liveMap.set(rec.id, view);
+        }
       }
     }
     if (liveIds.length !== ids.length) {
