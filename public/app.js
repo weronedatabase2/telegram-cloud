@@ -672,6 +672,15 @@ function normalizeIndexPayload(payload, fallbackChatId) {
       : null;
     if (manifest && !manifest.length) manifest = null;
 
+    const rawRef = item.shared_ref;
+    const sharedRef = rawRef && typeof rawRef === 'object' && rawRef.share_id
+      ? {
+          share_id: String(rawRef.share_id).trim(),
+          owner_username: String(rawRef.owner_username || ''),
+          access: String(rawRef.access || 'anyone'),
+        }
+      : null;
+
     files.push({
       id,
       file_name: fileName,
@@ -684,6 +693,7 @@ function normalizeIndexPayload(payload, fallbackChatId) {
       uploaded_at: String(item.uploaded_at || nowIso()),
       chunk_count: manifest ? manifest.length : (Number(item.chunk_count) || 0),
       chunk_manifest: manifest,
+      shared_ref: sharedRef,
     });
   }
 
@@ -750,6 +760,11 @@ function buildIndexPayload() {
       uploaded_at: f.uploaded_at || '',
       chunk_count: Number(f.chunk_count) || 0,
       chunk_manifest: Array.isArray(f.chunk_manifest) && f.chunk_manifest.length ? f.chunk_manifest : null,
+      shared_ref: f.shared_ref?.share_id ? {
+        share_id: String(f.shared_ref.share_id),
+        owner_username: String(f.shared_ref.owner_username || ''),
+        access: String(f.shared_ref.access || 'anyone'),
+      } : null,
     }));
 
   return {
@@ -1219,6 +1234,11 @@ async function downloadSharedFile(share) {
   }
 }
 
+function isLinkedShareFile(file) {
+  return Boolean(file?.shared_ref?.share_id);
+}
+
+// Instant Save to My Drive: links the shared file directly into your Drive index with zero re-uploading.
 async function saveSharedToMyDrive(share, triggerBtn = null) {
   if (!state.token || !state.storageChatId) {
     toast('Sign in and select a storage chat first to save to My Drive.');
@@ -1230,6 +1250,65 @@ async function saveSharedToMyDrive(share, triggerBtn = null) {
   const fileSize = Number(meta.file_size) || 0;
   const chunkCount = Number(meta.chunk_count) || 0;
 
+  const existing = state.files.find((f) => f.shared_ref?.share_id === share.id);
+  if (existing) {
+    toast(`“${existing.file_name}” is already in My Drive`);
+    return true;
+  }
+
+  setBusy(triggerBtn, true, 'Saving…');
+  try {
+    state.files.unshift({
+      id: makeId(),
+      file_name: fileName,
+      folder_path: '',
+      file_id: '',
+      file_size: fileSize,
+      mime_type: mimeType,
+      message_id: 0,
+      chat_id: String(state.storageChatId),
+      uploaded_at: nowIso(),
+      chunk_count: chunkCount,
+      chunk_manifest: null,
+      shared_ref: {
+        share_id: String(share.id),
+        owner_username: String(share.owner_username || ''),
+        access: String(share.access || 'anyone'),
+      },
+    });
+    await syncIndexBestEffort();
+    renderAll();
+    toast(`Saved “${fileName}” to My Drive (instant link)`);
+    return true;
+  } catch (e) {
+    toast(e.message || 'Could not save to My Drive.', 6000);
+    return false;
+  } finally {
+    setBusy(triggerBtn, false);
+  }
+}
+
+// Optional full copy into the user's own Telegram bot chat so the file survives even if the owner deletes/revokes it.
+async function materializeLinkedFile(file) {
+  if (!isLinkedShareFile(file)) return false;
+  if (!state.token || !state.storageChatId) {
+    toast('Sign in and select a storage chat first.');
+    return false;
+  }
+  const fileName = cleanFileName(file.file_name) || 'shared-file';
+  const fileSize = Number(file.file_size) || 0;
+  const chunkCount = Number(file.chunk_count) || 0;
+  const share = {
+    id: file.shared_ref.share_id,
+    access: file.shared_ref.access || 'anyone',
+    meta: {
+      file_name: fileName,
+      file_size: fileSize,
+      mime_type: file.mime_type || 'application/octet-stream',
+      chunk_count: chunkCount,
+    },
+  };
+
   const row = createTransferRow({
     kind: 'copy',
     name: fileName,
@@ -1237,7 +1316,6 @@ async function saveSharedToMyDrive(share, triggerBtn = null) {
     pausable: chunkCount > 1,
   });
 
-  setBusy(triggerBtn, true, 'Saving…');
   try {
     const result = await window.TGTransfers.runPipelinedShareCopy({
       workerUrl: WORKER_URL,
@@ -1250,34 +1328,29 @@ async function saveSharedToMyDrive(share, triggerBtn = null) {
         tgCall('deleteMessage', { jsonBody: { chat_id: state.storageChatId, message_id: msgId }, maxAttempts: 1 }).catch(() => {});
       },
     });
-    state.files.unshift({
-      id: makeId(),
-      file_name: fileName,
-      folder_path: '',
-      file_id: result.file_id,
-      file_size: result.file_size,
-      mime_type: mimeType,
-      message_id: result.message_id,
-      chat_id: String(state.storageChatId),
-      uploaded_at: nowIso(),
-      chunk_count: result.chunk_count,
-      chunk_manifest: result.chunk_manifest,
-    });
+    const target = state.files.find((f) => f.id === file.id);
+    if (target) {
+      target.file_id = result.file_id;
+      target.file_size = result.file_size || fileSize;
+      target.message_id = result.message_id;
+      target.chat_id = String(state.storageChatId);
+      target.chunk_count = result.chunk_count;
+      target.chunk_manifest = result.chunk_manifest;
+      target.shared_ref = null;
+    }
     await syncIndexBestEffort();
     renderAll();
-    row.finish(true, 'Saved to Drive');
-    toast(`Saved “${fileName}” to My Drive`);
+    row.finish(true, 'Own copy saved');
+    toast(`Saved independent copy of “${fileName}” to your Telegram`);
     return true;
   } catch (e) {
     if (e?.name === 'AbortError') {
       row.finish(false, 'Cancelled');
     } else {
       row.finish(false, e.message || 'Copy failed');
-      toast(e.message || 'Could not save to My Drive.', 6000);
+      toast(e.message || 'Could not copy file (original share may have been revoked).', 6000);
     }
     return false;
-  } finally {
-    setBusy(triggerBtn, false);
   }
 }
 
@@ -1580,6 +1653,7 @@ function cloneFileRecord(file, { fileName, folderPath }) {
     chunk_manifest: Array.isArray(file.chunk_manifest)
       ? file.chunk_manifest.map((m) => ({ ...m }))
       : null,
+    shared_ref: file.shared_ref?.share_id ? { ...file.shared_ref } : null,
   };
 }
 
@@ -1698,6 +1772,13 @@ async function backendDeleteFolder(path) {
 }
 
 async function createDriveStreamUrl(file) {
+  if (isLinkedShareFile(file)) {
+    return createShareStreamUrl({
+      id: file.shared_ref.share_id,
+      access: file.shared_ref.access || 'anyone',
+      meta: { file_name: file.file_name },
+    });
+  }
   const res = await workerJson('/stream/create', {
     method: 'POST',
     jsonBody: {
@@ -1732,6 +1813,13 @@ async function createShareStreamUrl(share) {
 }
 
 function driveChunkUrls(file) {
+  if (isLinkedShareFile(file)) {
+    const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(file.shared_ref.share_id)}/file`;
+    const count = Number(file.chunk_count) || 0;
+    return count > 0
+      ? Array.from({ length: count }, (_, i) => `${baseUrl}?part=${i}`)
+      : [baseUrl];
+  }
   const manifest = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length
     ? [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))
     : null;
@@ -2597,7 +2685,11 @@ function metaFor(item) {
     const n = folderFileCount(item.path);
     return n ? `${n} file${n === 1 ? '' : 's'}` : 'Empty';
   }
-  const bits = [formatDate(item.uploaded_at), formatSize(item.file_size)];
+  const bits = [];
+  if (isLinkedShareFile(item)) {
+    bits.push(item.shared_ref.owner_username ? `Linked · @${item.shared_ref.owner_username}` : 'Linked');
+  }
+  bits.push(formatDate(item.uploaded_at), formatSize(item.file_size));
   if ((state.mode === 'recent' || state.query) && item.folder_path) bits.push(item.folder_path);
   return bits.join(' · ');
 }
@@ -2611,12 +2703,16 @@ function renderItemList(items, container) {
     <div class="hidden grid-cols-[minmax(0,1fr)_10rem_7rem_3rem] gap-3 border-b border-[#e0e3e7] px-4 py-2.5 text-xs font-medium text-[#80868b] md:grid dark:border-white/10" aria-hidden="true"><span>Name</span><span>Modified</span><span>Size</span><span></span></div>
     ${items.map((item) => {
       const isFolder = item.kind === 'folder';
+      const isLinked = !isFolder && isLinkedShareFile(item);
       const name = isFolder ? item.name : item.file_name;
       const date = isFolder ? '' : (item.uploaded_at || '');
       const size = isFolder ? '' : formatSize(item.file_size);
+      const linkedPill = isLinked
+        ? `<span class="hidden shrink-0 rounded-full bg-[#edf2fc] px-2 py-0.5 text-[10px] font-medium text-[#0b57d0] md:inline-block dark:bg-[#004a77]/60 dark:text-[#a8c7fa]" title="Instant linked file — use ⋮ → Make own copy to store permanently in your Telegram">Linked</span>`
+        : '';
       return `<div class="file-row drop-target relative flex min-h-16 cursor-pointer items-center gap-3 px-3 py-2 sm:px-4 ${isFolder ? 'drop-folder' : ''}" role="button" tabindex="0" data-open-kind="${item.kind}" data-open-path="${esc(isFolder ? item.path : '')}" data-open-id="${esc(isFolder ? '' : item.id)}" aria-label="${esc(name)}">
         ${isFolder ? folderSVG('size-9') : fileSVG(item, 'size-9')}
-        <span class="min-w-0 flex-1"><span class="block truncate text-[15px]">${esc(name)}</span><span class="block truncate text-xs text-[#80868b] md:hidden">${esc(metaFor(item))}</span></span>
+        <span class="min-w-0 flex-1"><span class="flex items-center gap-1.5"><span class="truncate text-[15px]">${esc(name)}</span>${linkedPill}</span><span class="block truncate text-xs text-[#80868b] md:hidden">${esc(metaFor(item))}</span></span>
         <span class="hidden w-40 truncate text-sm text-[#5f6368] md:block dark:text-[#9aa0a6]">${esc(isFolder ? metaFor(item) : formatDate(date))}</span>
         <span class="hidden w-20 text-sm text-[#5f6368] md:block dark:text-[#9aa0a6]">${esc(size)}</span>
         ${moreButton(item, true)}
@@ -3842,20 +3938,24 @@ els.btnAccount.addEventListener('click', (e) => {
 
 function showItemMenu(anchor, item) {
   const isFolder = item.kind === 'folder';
+  const fileObj = item.file || item;
+  const isLinked = !isFolder && isLinkedShareFile(fileObj);
   const items = [
     { iconName: isFolder ? 'folder' : 'eye', label: 'Open', action: () => openItem(item) },
   ];
   if (!isFolder) {
-    items.push(
-      { iconName: 'download', label: 'Download', action: () => downloadFile(item.file || item) },
-      { iconName: 'share', label: 'Share', action: () => openShareModal(item.file || item) },
-    );
+    items.push({ iconName: 'download', label: 'Download', action: () => downloadFile(fileObj) });
+    if (isLinked) {
+      items.push({ iconName: 'save', label: 'Make own copy', action: () => materializeLinkedFile(fileObj) });
+    } else {
+      items.push({ iconName: 'share', label: 'Share', action: () => openShareModal(fileObj) });
+    }
   }
   items.push(
     { iconName: 'pencil', label: 'Rename', action: () => renamePrompt(item) },
     { iconName: 'move', label: 'Move to…', action: () => movePrompt(item) },
     { iconName: 'copy', label: 'Copy to…', action: () => copyPrompt(item) },
-    { iconName: 'trash', label: 'Delete', danger: true, action: () => deletePrompt(item) },
+    { iconName: 'trash', label: isLinked ? 'Remove from Drive' : 'Delete', danger: true, action: () => deletePrompt(item) },
   );
   openMenu(anchor, items);
 }
@@ -4005,10 +4105,13 @@ function deletePrompt(item) {
   deleteAction = item;
   const isFolder = item.kind === 'folder';
   const name = isFolder ? item.name : item.file_name;
+  const isLinked = !isFolder && isLinkedShareFile(item.file || item);
   els.deleteDesc.textContent = !isFolder
-    ? `Delete “${name}”? It will also be removed from Telegram.`
+    ? (isLinked
+        ? `Remove linked file “${name}” from your Drive? The original shared file won't be affected.`
+        : `Delete “${name}”? It will also be removed from Telegram.`)
     : folderFileCount(item.path) > 0
-      ? `Delete “${name}” and everything inside it? This also removes those files from Telegram.`
+      ? `Delete “${name}” and everything inside it? This also removes your uploaded files from Telegram.`
       : `Delete the empty folder “${name}”?`;
   showModal(els.deleteModal);
 }

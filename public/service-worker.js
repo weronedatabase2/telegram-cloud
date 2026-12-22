@@ -1,5 +1,5 @@
 /* Telegram Cloud Storage - Service Worker */
-const CACHE_NAME = 'telegram-cloud-v32';
+const CACHE_NAME = 'telegram-cloud-v33';
 const ASSETS = [
   './',
   './style.css',
