@@ -47,7 +47,8 @@ const els = {
   btnShareCancel: $('btn-share-cancel'), btnShareCreate: $('btn-share-create'),
   shareExistingWrap: $('share-existing-wrap'), shareExistingList: $('share-existing-list'),
   verifyModal: $('verify-modal'), verifyLoading: $('verify-loading'), verifyReady: $('verify-ready'),
-  verifyLink: $('verify-link'), verifyStatus: $('verify-status'), btnVerifyCopyCmd: $('btn-verify-copy-cmd'), verifyError: $('verify-error'),
+  verifyLink: $('verify-link'), verifyBotHandle: $('verify-bot-handle'), verifyCmdInput: $('verify-cmd-input'),
+  verifyStatus: $('verify-status'), btnVerifyCopyCmd: $('btn-verify-copy-cmd'), btnVerifyCheck: $('btn-verify-check'), verifyError: $('verify-error'),
   btnVerifyClose: $('btn-verify-close'),
   previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewToolbar: $('preview-toolbar'),
   previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
@@ -834,6 +835,26 @@ async function restoreFromTelegram(chatId) {
   };
 }
 
+let autoVerifyAttempted = false;
+
+async function tryAutoVerifyUsername() {
+  if (!state.token || !state.storageChatId || !WORKER_URL) return false;
+  if (state.verifiedUsername) return true;
+  autoVerifyAttempted = true;
+  try {
+    const res = await workerJson('/verify/auto', {
+      method: 'POST',
+      jsonBody: { chat_id: state.storageChatId },
+    });
+    if (res.ok && res.verified && res.username) {
+      state.verifiedUsername = res.username;
+      updateHandleUI();
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 /* ---------------- Sharing & Handle Verification API helpers ---------------- */
 async function fetchSharedLists() {
   if (!state.token || !WORKER_URL) return;
@@ -847,6 +868,14 @@ async function fetchSharedLists() {
   if (meRes.ok) {
     state.verificationEnabled = Boolean(meRes.verification_enabled);
     state.verifiedUsername = meRes.verified ? (meRes.username || null) : null;
+  }
+  // Automatically verify personal @username from the user's private storage chat if not yet linked.
+  if (!state.verifiedUsername && state.storageChatId && !autoVerifyAttempted) {
+    const linked = await tryAutoVerifyUsername();
+    if (linked) {
+      const refreshedInbox = await workerJson('/shares/inbox');
+      if (refreshedInbox.ok && Array.isArray(refreshedInbox.shares)) state.sharedInbox = refreshedInbox.shares;
+    }
   }
   updateSharedBadge();
   updateHandleUI();
@@ -870,9 +899,11 @@ function updateHandleUI() {
 let verifyPollTimer = null;
 let verifyFocusCleanup = null;
 let activeVerifyCommand = '';
+let activeVerifyChecker = null;
 function stopVerifyPolling() {
   if (verifyPollTimer) { clearInterval(verifyPollTimer); verifyPollTimer = null; }
   if (verifyFocusCleanup) { verifyFocusCleanup(); verifyFocusCleanup = null; }
+  activeVerifyChecker = null;
 }
 function closeVerifyModal() {
   stopVerifyPolling();
@@ -883,6 +914,9 @@ els.btnVerifyClose.addEventListener('click', closeVerifyModal);
 els.verifyModal.addEventListener('click', (e) => { if (e.target === els.verifyModal) closeVerifyModal(); });
 els.btnVerifyCopyCmd?.addEventListener('click', () => {
   if (activeVerifyCommand) copyText(activeVerifyCommand, 'Copied! Paste & send it in the verifier bot chat.');
+});
+els.btnVerifyCheck?.addEventListener('click', () => {
+  if (activeVerifyChecker) activeVerifyChecker(true);
 });
 
 async function openVerifyModal({ onVerified = null } = {}) {
@@ -904,19 +938,22 @@ async function openVerifyModal({ onVerified = null } = {}) {
 
   els.verifyLink.href = res.deep_link;
   activeVerifyCommand = `/start ${res.nonce}`;
+  if (els.verifyBotHandle) els.verifyBotHandle.textContent = res.verify_bot_username ? `@${res.verify_bot_username}` : 'the verifier bot';
+  if (els.verifyCmdInput) els.verifyCmdInput.value = activeVerifyCommand;
   els.verifyReady.hidden = false;
 
   const nonce = res.nonce;
   const startedAt = Date.now();
   let checking = false;
 
-  const checkStatus = async () => {
+  const checkStatus = async (manual = false) => {
     if (checking) return;
     if (els.verifyModal.hidden || Date.now() - startedAt > 10 * 60 * 1000) {
       stopVerifyPolling();
       return;
     }
     checking = true;
+    if (manual) els.verifyStatus.textContent = 'Checking…';
     try {
       const st = await workerJson(`/verify/status?nonce=${encodeURIComponent(nonce)}`);
       if (!st.ok) return;
@@ -937,25 +974,30 @@ async function openVerifyModal({ onVerified = null } = {}) {
         stopVerifyPolling();
         els.verifyError.textContent = 'Verification link expired. Close and try again.';
         els.verifyError.hidden = false;
+      } else if (manual) {
+        els.verifyStatus.textContent = 'Still waiting — make sure you sent the command to the bot.';
       }
     } finally {
       checking = false;
     }
   };
 
-  verifyPollTimer = setInterval(checkStatus, 2000);
+  activeVerifyChecker = checkStatus;
+  verifyPollTimer = setInterval(() => checkStatus(false), 2000);
   const onReturn = () => {
-    if (document.visibilityState === 'visible') checkStatus();
+    if (document.visibilityState === 'visible') checkStatus(false);
   };
+  const onFocus = () => checkStatus(false);
   document.addEventListener('visibilitychange', onReturn);
-  window.addEventListener('focus', checkStatus);
+  window.addEventListener('focus', onFocus);
   verifyFocusCleanup = () => {
     document.removeEventListener('visibilitychange', onReturn);
-    window.removeEventListener('focus', checkStatus);
+    window.removeEventListener('focus', onFocus);
   };
 }
 
 async function unlinkVerifiedHandle() {
+  autoVerifyAttempted = true;
   const res = await workerJson('/verify/me', { method: 'DELETE' });
   if (res.ok) {
     state.verifiedUsername = null;
@@ -1843,8 +1885,12 @@ els.btnSetup.addEventListener('click', async () => {
     if (!json.ok) return setupError(json.error || 'Could not open Drive.');
     state.storageChatId = String(chatId);
     state.storageChatTitle = json.chat_title || chatTitle;
+    autoVerifyAttempted = false;
     saveSession();
     els.setupShareBanner.hidden = true;
+
+    // Automatically link personal Telegram @username from this private storage chat on first login.
+    await tryAutoVerifyUsername();
 
     if (state.pendingShareId) {
       await openShareLanding(state.pendingShareId);
@@ -1868,7 +1914,7 @@ els.btnLogout.addEventListener('click', () => {
   state.indexMessageId = null; state.indexFileId = null; state.indexUpdatedAt = null;
   state.files = []; state.folderRecords = []; state.explicitFolders = [];
   state.sharedInbox = []; state.sharedMine = [];
-  state.verifiedUsername = null; state.verificationEnabled = false;
+  state.verifiedUsername = null; state.verificationEnabled = false; autoVerifyAttempted = false;
   state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
   clearSession(); closeSidebar(); closeMenu(); updateSharedBadge();
   els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;

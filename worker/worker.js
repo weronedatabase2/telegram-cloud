@@ -44,7 +44,7 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.4.2';
+const VERSION = '2.5.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -481,14 +481,27 @@ async function handleVerifyWebhook(request, env) {
   const rawUsername = String(from.username || '').trim();
   const normUsername = normalizeUsername(rawUsername);
   if (!normUsername) {
+    const errMsg = 'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then try again.';
     await env.SHARES_KV.put(
       nonceKey,
       JSON.stringify({
         ...nonceRec,
         status: 'error',
-        error: 'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then try again.',
+        error: errMsg,
       }),
       { expirationTtl: 180 }
+    );
+    await env.SHARES_KV.put(
+      `verify_done:${nonce}`,
+      '1',
+      {
+        expirationTtl: 180,
+        metadata: {
+          owner_hash: nonceRec.owner_hash,
+          status: 'error',
+          error: errMsg,
+        },
+      }
     );
     await sendVerifyBotMessage(
       verifyToken,
@@ -517,6 +530,7 @@ async function handleVerifyWebhook(request, env) {
       username: normUsername,
       raw_username: rawUsername,
       telegram_id: String(from.id || ''),
+      method: 'webhook',
       verified_at: verifiedAt,
     })
   );
@@ -525,6 +539,7 @@ async function handleVerifyWebhook(request, env) {
     JSON.stringify({
       owner_hash: ownerHash,
       telegram_id: String(from.id || ''),
+      method: 'webhook',
       verified_at: verifiedAt,
     })
   );
@@ -539,6 +554,20 @@ async function handleVerifyWebhook(request, env) {
     }),
     { expirationTtl: 180 }
   );
+  // Separate completion key with metadata so kv.list() reads it immediately without Cloudflare KV's 60s get() edge cache.
+  await env.SHARES_KV.put(
+    `verify_done:${nonce}`,
+    '1',
+    {
+      expirationTtl: 180,
+      metadata: {
+        owner_hash: ownerHash,
+        status: 'verified',
+        username: rawUsername,
+        verified_at: verifiedAt,
+      },
+    }
+  );
 
   await sendVerifyBotMessage(
     verifyToken,
@@ -546,6 +575,116 @@ async function handleVerifyWebhook(request, env) {
     `✅ Verified! Your Telegram handle @${rawUsername} is now linked to Telegram Cloud. You can return to the app.`
   );
   return new Response('ok', { status: 200 });
+}
+
+async function handleVerifyAuto(request, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+  const chatId = String(body?.chat_id || '').trim();
+  if (!chatId) {
+    return jsonResponse({ ok: false, error: 'chat_id is required' }, 400, corsHeaders);
+  }
+
+  const caller = await verifyBotIdentity(token);
+  if (!caller.ok) {
+    return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
+  }
+
+  // Already verified? Return immediately.
+  const existing = await getVerifiedHandle(env.SHARES_KV, caller.hash);
+  if (existing?.username) {
+    return jsonResponse(
+      {
+        ok: true,
+        verified: true,
+        username: existing.raw_username || existing.username,
+        method: existing.method || 'webhook',
+        verified_at: existing.verified_at || null,
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  // Ask Telegram server-side for the chosen storage chat. Only private chats with a user who /started this bot succeed.
+  let chatRes;
+  try {
+    chatRes = await fetch(`https://api.telegram.org/bot${token}/getChat?chat_id=${encodeURIComponent(chatId)}`, {
+      method: 'GET',
+    });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: 'Could not reach Telegram to inspect storage chat.' }, 502, corsHeaders);
+  }
+  let chatPayload = {};
+  try { chatPayload = await chatRes.json(); } catch (err) {}
+  if (!chatRes.ok || !chatPayload.ok || !chatPayload.result) {
+    return jsonResponse({ ok: true, verified: false, reason: 'chat_unavailable' }, 200, corsHeaders);
+  }
+
+  const chat = chatPayload.result;
+  if (chat.type !== 'private') {
+    return jsonResponse({ ok: true, verified: false, reason: 'not_private_chat' }, 200, corsHeaders);
+  }
+
+  const rawUsername = String(chat.username || '').trim();
+  const normUsername = normalizeUsername(rawUsername);
+  if (!normUsername) {
+    return jsonResponse({ ok: true, verified: false, reason: 'no_username' }, 200, corsHeaders);
+  }
+
+  // Do not silently hijack a handle already strongly verified via the central verifier bot by another storage bot.
+  const existingOwner = await kvReadJson(env.SHARES_KV, `handle_owner:${normUsername}`, null);
+  if (existingOwner && existingOwner.owner_hash && existingOwner.owner_hash !== caller.hash) {
+    if (existingOwner.method === 'webhook') {
+      return jsonResponse({ ok: true, verified: false, reason: 'needs_manual_verify' }, 200, corsHeaders);
+    }
+    await env.SHARES_KV.delete(`user_handle:${existingOwner.owner_hash}`);
+  }
+
+  const verifiedAt = new Date().toISOString();
+  await env.SHARES_KV.put(
+    `user_handle:${caller.hash}`,
+    JSON.stringify({
+      username: normUsername,
+      raw_username: rawUsername,
+      telegram_id: String(chat.id || ''),
+      method: 'auto',
+      verified_at: verifiedAt,
+    })
+  );
+  await env.SHARES_KV.put(
+    `handle_owner:${normUsername}`,
+    JSON.stringify({
+      owner_hash: caller.hash,
+      telegram_id: String(chat.id || ''),
+      method: 'auto',
+      verified_at: verifiedAt,
+    })
+  );
+
+  return jsonResponse(
+    {
+      ok: true,
+      verified: true,
+      username: rawUsername,
+      method: 'auto',
+      verified_at: verifiedAt,
+    },
+    200,
+    corsHeaders
+  );
 }
 
 async function handleVerifyStatus(request, url, env, corsHeaders) {
@@ -564,6 +703,35 @@ async function handleVerifyStatus(request, url, env, corsHeaders) {
   }
 
   const callerHash = await sha256Hex(token);
+
+  // Check uncached kv.list() on verify_done:<nonce> first to avoid Cloudflare KV's 60s get() edge cache.
+  if (typeof env.SHARES_KV.list === 'function') {
+    try {
+      const doneList = await env.SHARES_KV.list({ prefix: `verify_done:${nonce}`, limit: 1 });
+      const hit = doneList?.keys?.find((k) => k.name === `verify_done:${nonce}`);
+      const meta = hit?.metadata;
+      if (meta) {
+        if (meta.owner_hash && meta.owner_hash !== callerHash) {
+          return jsonResponse({ ok: false, error: 'Forbidden' }, 403, corsHeaders);
+        }
+        if (meta.status === 'verified' && meta.username) {
+          return jsonResponse(
+            { ok: true, status: 'verified', username: meta.username, verified_at: meta.verified_at || null },
+            200,
+            corsHeaders
+          );
+        }
+        if (meta.status === 'error') {
+          return jsonResponse(
+            { ok: true, status: 'error', error: meta.error || 'Verification failed.' },
+            200,
+            corsHeaders
+          );
+        }
+      }
+    } catch (err) {}
+  }
+
   const rec = await kvReadJson(env.SHARES_KV, `verify_nonce:${nonce}`, null);
   if (!rec) {
     return jsonResponse({ ok: true, status: 'expired' }, 200, corsHeaders);
@@ -1851,6 +2019,9 @@ export default {
 
     if (path === '/verify/start') {
       return handleVerifyStart(request, url, env, cors.headers);
+    }
+    if (path === '/verify/auto') {
+      return handleVerifyAuto(request, env, cors.headers);
     }
     if (path === '/verify/status') {
       return handleVerifyStatus(request, url, env, cors.headers);
