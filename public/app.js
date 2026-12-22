@@ -52,6 +52,7 @@ const els = {
   btnVerifyClose: $('btn-verify-close'),
   previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewToolbar: $('preview-toolbar'),
   previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
+  btnPreviewPrev: $('btn-preview-prev'), btnPreviewNext: $('btn-preview-next'),
   previewLoading: $('preview-loading'), previewLoadingText: $('preview-loading-text'), previewBody: $('preview-body'),
   installBar: $('install-bar'), btnInstall: $('btn-install'), btnInstallClose: $('btn-install-close'),
   mNavDrive: $('m-nav-drive'), mNavShared: $('m-nav-shared'), mNavRecent: $('m-nav-recent'),
@@ -1915,6 +1916,7 @@ els.btnLogout.addEventListener('click', () => {
   state.files = []; state.folderRecords = []; state.explicitFolders = [];
   state.sharedInbox = []; state.sharedMine = [];
   state.verifiedUsername = null; state.verificationEnabled = false; autoVerifyAttempted = false;
+  imageBlobCache.clear(); imageCacheBytes = 0;
   state.currentPath = ''; state.mode = 'drive'; state.query = ''; state.appActive = false;
   clearSession(); closeSidebar(); closeMenu(); updateSharedBadge();
   els.appView.hidden = true; els.shareView.hidden = true; els.setupView.hidden = false;
@@ -2072,10 +2074,28 @@ els.sharedList.addEventListener('click', async (e) => {
     const share = src.find((s) => s.id === openBtn.dataset.openShare);
     if (!share) return;
     if (isPreviewable(share.meta || {})) {
+      let gallery = null;
+      if (window.TGViewer?.detectKind?.(share.meta || {}) === 'image') {
+        const shareImages = src.filter((s) => window.TGViewer.detectKind(s.meta || {}) === 'image');
+        const idx = shareImages.findIndex((s) => s.id === share.id);
+        if (shareImages.length > 1 && idx >= 0) {
+          gallery = {
+            index: idx,
+            items: shareImages.map((s) => ({
+              file: s.meta,
+              cacheKey: `share:${s.id}`,
+              blobFetcher: (onProgress, signal) => fetchSharedFileBlob(s, { onProgress, signal }),
+              onDownload: () => downloadSharedFile(s),
+            })),
+          };
+        }
+      }
       openPreview(share.meta, {
+        cacheKey: `share:${share.id}`,
         blobFetcher: (onProgress, signal) => fetchSharedFileBlob(share, { onProgress, signal }),
         streamUrlFetcher: () => createShareStreamUrl(share),
         onDownload: () => downloadSharedFile(share),
+        gallery,
       });
     } else {
       downloadSharedFile(share);
@@ -2237,16 +2257,118 @@ function itemFromKey(key) {
 function openItem(item) {
   if (!item) return;
   if (item.kind === 'folder') return goDrive(item.path);
-  if (isPreviewable(item)) return openPreview(item);
-  downloadFile(item.file || item);
+  const fileObj = item.file || item;
+  if (isPreviewable(fileObj)) {
+    let gallery = null;
+    if (window.TGViewer?.detectKind?.(fileObj) === 'image') {
+      const visibleImages = currentItems().files.filter((f) => window.TGViewer.detectKind(f) === 'image');
+      const idx = visibleImages.findIndex((f) => f.id === fileObj.id);
+      if (visibleImages.length > 1 && idx >= 0) {
+        gallery = {
+          index: idx,
+          items: visibleImages.map((f) => ({
+            file: f,
+            cacheKey: `drive:${f.id}`,
+            blobFetcher: null,
+            onDownload: () => downloadFile(f),
+          })),
+        };
+      }
+    }
+    return openPreview(fileObj, { cacheKey: `drive:${fileObj.id}`, gallery });
+  }
+  downloadFile(fileObj);
+}
+
+/* Bounded LRU cache for instant swiping across recently viewed & prefetched images */
+const IMAGE_CACHE_MAX_ITEMS = 12;
+const IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const IMAGE_PREFETCH_MAX_BYTES = 25 * 1024 * 1024;
+const imageBlobCache = new Map(); // key -> { blob, bytes }
+let imageCacheBytes = 0;
+
+function getCachedImageBlob(key) {
+  if (!key || !imageBlobCache.has(key)) return null;
+  const entry = imageBlobCache.get(key);
+  imageBlobCache.delete(key);
+  imageBlobCache.set(key, entry);
+  return entry.blob;
+}
+
+function setCachedImageBlob(key, blob) {
+  if (!key || !blob || blob.size > IMAGE_CACHE_MAX_BYTES) return;
+  if (imageBlobCache.has(key)) {
+    imageCacheBytes -= imageBlobCache.get(key).bytes;
+    imageBlobCache.delete(key);
+  }
+  imageBlobCache.set(key, { blob, bytes: blob.size });
+  imageCacheBytes += blob.size;
+  while (imageBlobCache.size > IMAGE_CACHE_MAX_ITEMS || imageCacheBytes > IMAGE_CACHE_MAX_BYTES) {
+    const oldestKey = imageBlobCache.keys().next().value;
+    if (!oldestKey) break;
+    imageCacheBytes -= imageBlobCache.get(oldestKey).bytes;
+    imageBlobCache.delete(oldestKey);
+  }
 }
 
 let previewSessionId = 0;
 let previewCleanup = null;
 let previewAbort = null;
+let prefetchAbort = null;
 let previewDownloadAction = null;
+let previewGallery = null;
 
-async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, onDownload = null } = {}) {
+function updatePreviewNavButtons() {
+  const hasGallery = Boolean(previewGallery && previewGallery.items.length > 1);
+  if (!hasGallery) {
+    els.btnPreviewPrev.hidden = true;
+    els.btnPreviewNext.hidden = true;
+    return;
+  }
+  els.btnPreviewPrev.hidden = previewGallery.index <= 0;
+  els.btnPreviewNext.hidden = previewGallery.index >= previewGallery.items.length - 1;
+}
+
+function prefetchGalleryNeighbors(gallery) {
+  if (prefetchAbort) { try { prefetchAbort.abort(); } catch (e) {} prefetchAbort = null; }
+  if (!gallery || gallery.items.length <= 1) return;
+  const ac = new AbortController();
+  prefetchAbort = ac;
+  const neighbors = [gallery.index + 1, gallery.index - 1]
+    .filter((i) => i >= 0 && i < gallery.items.length);
+
+  (async () => {
+    for (const idx of neighbors) {
+      if (ac.signal.aborted) return;
+      const entry = gallery.items[idx];
+      if (!entry || !entry.cacheKey || getCachedImageBlob(entry.cacheKey)) continue;
+      if ((Number(entry.file?.file_size) || 0) > IMAGE_PREFETCH_MAX_BYTES) continue;
+      try {
+        const blob = entry.blobFetcher
+          ? await entry.blobFetcher(null, ac.signal)
+          : await backendFileBlob(entry.file, { signal: ac.signal });
+        if (!ac.signal.aborted && blob) setCachedImageBlob(entry.cacheKey, blob);
+      } catch (e) {}
+    }
+  })();
+}
+
+function navigateGallery(delta) {
+  if (!previewGallery || previewGallery.items.length <= 1) return;
+  const nextIndex = previewGallery.index + delta;
+  if (nextIndex < 0 || nextIndex >= previewGallery.items.length) return;
+  previewGallery.index = nextIndex;
+  const entry = previewGallery.items[nextIndex];
+  openPreview(entry.file, {
+    cacheKey: entry.cacheKey,
+    blobFetcher: entry.blobFetcher,
+    onDownload: entry.onDownload,
+    gallery: previewGallery,
+    slideFrom: delta > 0 ? 'right' : 'left',
+  });
+}
+
+async function openPreview(file, { cacheKey = null, blobFetcher = null, streamUrlFetcher = null, onDownload = null, gallery = null, slideFrom = null } = {}) {
   const dlAction = onDownload || (() => downloadFile(file));
   const kind = window.TGViewer?.detectKind?.(file);
   const canStreamMedia = (kind === 'video' || kind === 'audio') && Boolean(window.TGViewer?.renderStream);
@@ -2260,20 +2382,40 @@ async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, 
 
   const mySession = ++previewSessionId;
   if (previewAbort) { try { previewAbort.abort(); } catch (e) {} previewAbort = null; }
+  if (prefetchAbort) { try { prefetchAbort.abort(); } catch (e) {} prefetchAbort = null; }
   if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
   const ac = new AbortController();
   previewAbort = ac;
   previewDownloadAction = dlAction;
+  previewGallery = (kind === 'image' && gallery && gallery.items.length > 1) ? gallery : null;
+  updatePreviewNavButtons();
+
+  const resolvedCacheKey = cacheKey || (file?.id ? `drive:${file.id}` : null);
+  const cachedBlob = kind === 'image' ? getCachedImageBlob(resolvedCacheKey) : null;
 
   els.previewTitle.textContent = file.file_name || 'Preview';
   els.previewToolbar.innerHTML = '';
-  els.previewBody.innerHTML = '';
-  els.previewBody.hidden = true;
-  els.previewLoading.hidden = false;
-  els.previewLoadingText.textContent = canStreamMedia ? 'Starting stream…' : 'Loading preview…';
+  if (!cachedBlob) {
+    els.previewBody.innerHTML = '';
+    els.previewBody.hidden = true;
+    els.previewLoading.hidden = false;
+    els.previewLoadingText.textContent = canStreamMedia ? 'Starting stream…' : 'Loading preview…';
+  }
+  const wasHidden = els.previewModal.hidden;
   els.previewModal.hidden = false;
   document.body.style.overflow = 'hidden';
-  els.btnPreviewClose.focus({ preventScroll: true });
+  if (wasHidden) els.btnPreviewClose.focus({ preventScroll: true });
+
+  const viewerOpts = previewGallery
+    ? {
+        slideFrom,
+        gallery: {
+          index: previewGallery.index,
+          total: previewGallery.items.length,
+          onNavigate: (delta) => navigateGallery(delta),
+        },
+      }
+    : {};
 
   try {
     // Stream video & audio of any size directly via Worker HTTP 206 byte-range endpoint (instant start, seekable, low RAM).
@@ -2304,23 +2446,27 @@ async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, 
       }
     }
 
-    const onProgress = (p) => {
-      if (mySession !== previewSessionId || !p) return;
-      const parts = [`${p.pct ?? 0}%`];
-      if (p.total > 0) parts.push(`${formatSize(p.loaded)} / ${formatSize(p.total)}`);
-      const spd = window.TGTransfers.formatSpeed(p.rate);
-      if (spd) parts.push(spd);
-      const eta = window.TGTransfers.formatEta(p.eta);
-      if (eta) parts.push(eta);
-      els.previewLoadingText.textContent = `Loading preview · ${parts.join(' · ')}`;
-    };
-    const blob = blobFetcher
-      ? await blobFetcher(onProgress, ac.signal)
-      : await backendFileBlob(file, { onProgress, signal: ac.signal });
-    if (mySession !== previewSessionId || els.previewModal.hidden) return;
+    let blob = cachedBlob;
+    if (!blob) {
+      const onProgress = (p) => {
+        if (mySession !== previewSessionId || !p) return;
+        const parts = [`${p.pct ?? 0}%`];
+        if (p.total > 0) parts.push(`${formatSize(p.loaded)} / ${formatSize(p.total)}`);
+        const spd = window.TGTransfers.formatSpeed(p.rate);
+        if (spd) parts.push(spd);
+        const eta = window.TGTransfers.formatEta(p.eta);
+        if (eta) parts.push(eta);
+        els.previewLoadingText.textContent = `Loading preview · ${parts.join(' · ')}`;
+      };
+      blob = blobFetcher
+        ? await blobFetcher(onProgress, ac.signal)
+        : await backendFileBlob(file, { onProgress, signal: ac.signal });
+      if (mySession !== previewSessionId || els.previewModal.hidden) return;
+      if (kind === 'image' && resolvedCacheKey) setCachedImageBlob(resolvedCacheKey, blob);
+    }
 
-    els.previewLoadingText.textContent = 'Rendering…';
-    const handle = await window.TGViewer.render(file, blob, els.previewBody, els.previewToolbar);
+    if (!cachedBlob) els.previewLoadingText.textContent = 'Rendering…';
+    const handle = await window.TGViewer.render(file, blob, els.previewBody, els.previewToolbar, viewerOpts);
     if (mySession !== previewSessionId || els.previewModal.hidden) {
       handle?.cleanup?.();
       return;
@@ -2328,6 +2474,7 @@ async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, 
     previewCleanup = handle?.cleanup || null;
     els.previewLoading.hidden = true;
     els.previewBody.hidden = false;
+    if (previewGallery) prefetchGalleryNeighbors(previewGallery);
   } catch (e) {
     if (e?.name === 'AbortError') return;
     if (mySession === previewSessionId) {
@@ -2340,14 +2487,19 @@ async function openPreview(file, { blobFetcher = null, streamUrlFetcher = null, 
 function closePreview() {
   previewSessionId++;
   if (previewAbort) { try { previewAbort.abort(); } catch (e) {} previewAbort = null; }
+  if (prefetchAbort) { try { prefetchAbort.abort(); } catch (e) {} prefetchAbort = null; }
   if (previewCleanup) { try { previewCleanup(); } catch (e) {} previewCleanup = null; }
   previewDownloadAction = null;
+  previewGallery = null;
+  updatePreviewNavButtons();
   els.previewBody.innerHTML = '';
   els.previewToolbar.innerHTML = '';
   els.previewModal.hidden = true;
   document.body.style.overflow = '';
 }
 els.btnPreviewClose.addEventListener('click', closePreview);
+els.btnPreviewPrev.addEventListener('click', (e) => { e.stopPropagation(); navigateGallery(-1); });
+els.btnPreviewNext.addEventListener('click', (e) => { e.stopPropagation(); navigateGallery(1); });
 els.previewModal.addEventListener('click', (e) => { if (e.target === els.previewModal) closePreview(); });
 els.previewDownload.addEventListener('click', (e) => { e.preventDefault(); previewDownloadAction?.(); });
 
@@ -2866,6 +3018,10 @@ function enterApp() {
   renderAll();
 }
 document.addEventListener('keydown', (e) => {
+  if (!els.previewModal.hidden && previewGallery) {
+    if (e.key === 'ArrowRight') { e.preventDefault(); navigateGallery(1); return; }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); navigateGallery(-1); return; }
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (state.appActive) { els.searchInput.focus(); els.searchInput.select(); } }
   if (e.key === 'Escape') {
     if (!els.previewModal.hidden) closePreview();

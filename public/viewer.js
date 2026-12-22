@@ -364,7 +364,7 @@
   }
 
   /* ---------------- Main Viewer Renderer ---------------- */
-  async function render(file, blob, container, toolbarEl) {
+  async function render(file, blob, container, toolbarEl, opts = {}) {
     const cleanups = [];
     const kind = detectKind(file);
     const ext = extOf(file?.file_name || '');
@@ -386,29 +386,163 @@
 
     if (kind === 'image') {
       const url = makeObjectUrl(blob);
+      const gallery = opts?.gallery && opts.gallery.total > 1 ? opts.gallery : null;
+      const slideFrom = opts?.slideFrom || null;
       let zoom = 1;
+
       const stage = document.createElement('div');
-      stage.className = 'grid h-full w-full place-items-center overflow-auto bg-black p-2';
+      stage.className = 'grid h-full w-full select-none place-items-center overflow-auto bg-black p-2';
+      stage.style.touchAction = gallery ? 'pan-y' : 'auto';
+
       const img = document.createElement('img');
       img.src = url;
       img.alt = file.file_name || '';
-      img.className = 'max-h-[75dvh] max-w-full object-contain transition-transform duration-150';
+      img.draggable = false;
+      img.className = 'max-h-[75dvh] max-w-full object-contain will-change-transform';
       stage.appendChild(img);
       container.appendChild(stage);
 
+      const applyZoom = (nextZoom) => {
+        zoom = nextZoom;
+        stage.style.touchAction = zoom > 1 ? 'auto' : (gallery ? 'pan-y' : 'auto');
+        img.style.transition = 'transform 160ms ease-out';
+        img.style.transform = zoom === 1 ? '' : `scale(${zoom})`;
+      };
+
+      // Subtle directional entrance transition when swiping/navigating between photos.
+      if (slideFrom === 'right' || slideFrom === 'left') {
+        const offset = slideFrom === 'right' ? 36 : -36;
+        img.style.transition = 'none';
+        img.style.opacity = '0.35';
+        img.style.transform = `translateX(${offset}px)`;
+        requestAnimationFrame(() => {
+          img.style.transition = 'transform 190ms cubic-bezier(.2,.8,.2,1), opacity 190ms ease-out';
+          img.style.opacity = '1';
+          img.style.transform = '';
+        });
+      }
+
+      // Double-tap / double-click toggles 1x <-> 2x zoom.
+      let lastTapAt = 0;
+      img.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        applyZoom(zoom > 1 ? 1 : 2);
+      });
+
+      // Interactive horizontal touch swipe for gallery navigation (disabled while zoomed in or pinching).
+      if (gallery) {
+        let startX = 0;
+        let startY = 0;
+        let lastDx = 0;
+        let startTime = 0;
+        let axis = null; // 'x' | 'y' | null
+        let active = false;
+
+        const onTouchStart = (e) => {
+          if (zoom > 1 || e.touches.length !== 1) {
+            active = false;
+            return;
+          }
+          const t = e.touches[0];
+          startX = t.clientX;
+          startY = t.clientY;
+          lastDx = 0;
+          startTime = performance.now();
+          axis = null;
+          active = true;
+        };
+
+        const onTouchMove = (e) => {
+          if (!active || zoom > 1 || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const dx = t.clientX - startX;
+          const dy = t.clientY - startY;
+          if (!axis) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            axis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y';
+          }
+          if (axis !== 'x') return;
+
+          e.preventDefault();
+          const hasPrev = gallery.index > 0;
+          const hasNext = gallery.index < gallery.total - 1;
+          const resisting = (dx > 0 && !hasPrev) || (dx < 0 && !hasNext);
+          lastDx = dx;
+          const visualDx = resisting ? dx * 0.28 : dx;
+          img.style.transition = 'none';
+          img.style.transform = `translateX(${visualDx}px)`;
+        };
+
+        const finishTouch = () => {
+          if (!active) return;
+          active = false;
+          const elapsed = Math.max(1, performance.now() - startTime);
+          const absDx = Math.abs(lastDx);
+          const velocity = absDx / elapsed;
+
+          // Handle double-tap on touchscreens (quick tap with minimal movement).
+          if (!axis && absDx < 10 && elapsed < 260) {
+            const now = performance.now();
+            if (now - lastTapAt < 300) {
+              lastTapAt = 0;
+              applyZoom(zoom > 1 ? 1 : 2);
+              return;
+            }
+            lastTapAt = now;
+            return;
+          }
+
+          if (axis !== 'x') return;
+          const hasPrev = gallery.index > 0;
+          const hasNext = gallery.index < gallery.total - 1;
+          const triggered = absDx > 55 || (absDx > 24 && velocity > 0.35);
+
+          if (triggered && lastDx < 0 && hasNext) {
+            img.style.transition = 'transform 130ms ease-in, opacity 130ms ease-in';
+            img.style.transform = 'translateX(-72px)';
+            img.style.opacity = '0.25';
+            setTimeout(() => gallery.onNavigate(1), 100);
+          } else if (triggered && lastDx > 0 && hasPrev) {
+            img.style.transition = 'transform 130ms ease-in, opacity 130ms ease-in';
+            img.style.transform = 'translateX(72px)';
+            img.style.opacity = '0.25';
+            setTimeout(() => gallery.onNavigate(-1), 100);
+          } else {
+            img.style.transition = 'transform 180ms cubic-bezier(.2,.8,.2,1)';
+            img.style.transform = '';
+          }
+        };
+
+        stage.addEventListener('touchstart', onTouchStart, { passive: true });
+        stage.addEventListener('touchmove', onTouchMove, { passive: false });
+        stage.addEventListener('touchend', finishTouch, { passive: true });
+        stage.addEventListener('touchcancel', finishTouch, { passive: true });
+        cleanups.push(() => {
+          stage.removeEventListener('touchstart', onTouchStart);
+          stage.removeEventListener('touchmove', onTouchMove);
+          stage.removeEventListener('touchend', finishTouch);
+          stage.removeEventListener('touchcancel', finishTouch);
+        });
+      }
+
       if (toolbarEl) {
+        const counterHtml = gallery
+          ? `<span class="rounded-full bg-white/15 px-2.5 py-1 text-xs font-medium tabular-nums text-white/90">${gallery.index + 1} / ${gallery.total}</span>`
+          : '';
         toolbarEl.innerHTML = `
+          ${counterHtml}
           <button type="button" data-z="-" class="viewer-top-btn" aria-label="Zoom out">−</button>
           <button type="button" data-z="0" class="viewer-top-btn">Fit</button>
           <button type="button" data-z="+" class="viewer-top-btn" aria-label="Zoom in">+</button>
         `;
-        toolbarEl.addEventListener('click', (e) => {
+        const onToolbarClick = (e) => {
           const b = e.target.closest('[data-z]'); if (!b) return;
-          if (b.dataset.z === '+') zoom = Math.min(4, zoom + 0.35);
-          else if (b.dataset.z === '-') zoom = Math.max(0.5, zoom - 0.35);
-          else zoom = 1;
-          img.style.transform = zoom === 1 ? '' : `scale(${zoom})`;
-        });
+          if (b.dataset.z === '+') applyZoom(Math.min(4, zoom + 0.35));
+          else if (b.dataset.z === '-') applyZoom(Math.max(0.5, zoom - 0.35));
+          else applyZoom(1);
+        };
+        toolbarEl.addEventListener('click', onToolbarClick);
+        cleanups.push(() => toolbarEl.removeEventListener('click', onToolbarClick));
       }
       return { cleanup: () => cleanups.forEach((fn) => fn()) };
     }

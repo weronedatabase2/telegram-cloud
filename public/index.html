@@ -441,6 +441,12 @@
         <button id="btn-preview-close" type="button" class="icon-btn !text-white" aria-label="Close preview"><svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div id="preview-stage" class="relative grid min-h-[16rem] max-h-[82dvh] flex-1 place-items-center overflow-hidden rounded-2xl bg-[#18191b]">
+        <button id="btn-preview-prev" type="button" hidden class="absolute left-2 top-1/2 z-20 grid size-11 -translate-y-1/2 place-items-center rounded-full bg-black/50 text-white backdrop-blur transition hover:bg-black/75 focus:outline-none focus:ring-2 focus:ring-white/60 sm:left-3" aria-label="Previous image">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button id="btn-preview-next" type="button" hidden class="absolute right-2 top-1/2 z-20 grid size-11 -translate-y-1/2 place-items-center rounded-full bg-black/50 text-white backdrop-blur transition hover:bg-black/75 focus:outline-none focus:ring-2 focus:ring-white/60 sm:right-3" aria-label="Next image">
+          <svg class="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
         <div id="preview-loading" class="flex flex-col items-center gap-3 py-16 text-sm text-white/80"><span class="spinner" aria-label="Loading"></span><span id="preview-loading-text">Loading preview…</span></div>
         <div id="preview-body" class="h-full w-full" hidden></div>
       </div>
