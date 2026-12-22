@@ -46,7 +46,7 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.5.1';
+const VERSION = '2.6.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -239,10 +239,11 @@ function isExpired(record) {
 }
 
 function publicShareView(record, isOwner = false) {
-  return {
+  const view = {
     id: record.id,
     file_internal_id: isOwner ? (record.file_internal_id || null) : undefined,
     access: record.access,
+    require_approval: record.access === 'invite' ? (record.require_approval !== false) : undefined,
     allowed_users: isOwner ? (record.allowed_users || []) : undefined,
     owner_username: record.owner_username || '',
     created_at: record.created_at,
@@ -250,6 +251,15 @@ function publicShareView(record, isOwner = false) {
     meta: record.meta,
     is_owner: isOwner,
   };
+  if (isOwner && record.access === 'invite') {
+    view.pending_requests = Array.isArray(record.pending_requests)
+      ? record.pending_requests.map((r) => ({ hash: r.hash, username: r.username, requested_at: r.requested_at }))
+      : [];
+    view.approved_users = Array.isArray(record.approved_users)
+      ? record.approved_users.map((a) => ({ hash: a.hash, username: a.username, approved_at: a.approved_at }))
+      : [];
+  }
+  return view;
 }
 
 function requireSharingConfigured(env, corsHeaders) {
@@ -850,7 +860,10 @@ async function handleShareCreate(request, env, corsHeaders) {
     sealedPayload = { token, file_id: fileId, chunk_manifest: null };
   }
 
-  const access = body.access === 'restricted' ? 'restricted' : 'anyone';
+  const access = body.access === 'restricted'
+    ? 'restricted'
+    : (body.access === 'invite' ? 'invite' : 'anyone');
+  const requireApproval = access === 'invite' ? (body.require_approval !== false) : false;
   let allowedUsers = [];
   if (access === 'restricted') {
     const rawUsers = Array.isArray(body.allowed_users)
@@ -907,7 +920,11 @@ async function handleShareCreate(request, env, corsHeaders) {
     id: shareId,
     file_internal_id: fileInternalId,
     access,
+    require_approval: access === 'invite' ? requireApproval : undefined,
     allowed_users: allowedUsers,
+    approved_users: access === 'invite' ? [] : undefined,
+    pending_requests: access === 'invite' ? [] : undefined,
+    denied_users: access === 'invite' ? [] : undefined,
     owner_hash: owner.hash,
     owner_username: ownerDisplayUsername,
     created_at: new Date().toISOString(),
@@ -930,6 +947,31 @@ async function handleShareCreate(request, env, corsHeaders) {
   return jsonResponse({ ok: true, share: publicShareView(record, true) }, 201, corsHeaders);
 }
 
+function remainingShareKvOptions(record) {
+  if (!record?.expires_at) return undefined;
+  const remaining = Math.ceil((Date.parse(record.expires_at) - Date.now()) / 1000);
+  return { expirationTtl: Math.max(60, remaining) };
+}
+
+async function kvHasUncachedPrefix(kv, exactKey) {
+  if (typeof kv?.list !== 'function') return null;
+  try {
+    const listed = await kv.list({ prefix: exactKey, limit: 1 });
+    return listed?.keys?.find((k) => k.name === exactKey) || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function resolveCallerDisplay(callerIdentity, env) {
+  const verifiedPersonal = await getVerifiedHandle(env?.SHARES_KV, callerIdentity.hash);
+  const displayUsername = verifiedPersonal?.raw_username || callerIdentity.rawUsername || callerIdentity.username || 'user';
+  const handles = [];
+  if (verifiedPersonal?.username) handles.push(verifiedPersonal.username);
+  if (callerIdentity.username && !handles.includes(callerIdentity.username)) handles.push(callerIdentity.username);
+  return { verifiedPersonal, displayUsername, handles };
+}
+
 async function authorizeShareAccess(request, record, env) {
   const token = extractToken(request);
   let callerHash = null;
@@ -943,17 +985,23 @@ async function authorizeShareAccess(request, record, env) {
     return { allowed: true, isOwner };
   }
 
-  // Restricted share: caller MUST authenticate with a Telegram-verified bot token.
+  // Restricted & Invite shares: caller MUST authenticate with a Telegram-verified bot token.
   if (!token) {
+    const isInvite = record.access === 'invite';
     return {
       allowed: false,
       status: 401,
       body: {
         ok: false,
         auth_required: true,
-        restricted: true,
+        restricted: !isInvite,
+        invite: isInvite,
+        require_approval: isInvite ? (record.require_approval !== false) : undefined,
         shared_by: record.owner_username || '',
-        error: 'Sign in with your Telegram Cloud bot to open this shared file.',
+        file_name: record.meta?.file_name || '',
+        error: isInvite
+          ? 'Sign in with your Telegram Cloud bot to open this invite link.'
+          : 'Sign in with your Telegram Cloud bot to open this shared file.',
       },
     };
   }
@@ -963,17 +1011,117 @@ async function authorizeShareAccess(request, record, env) {
     return {
       allowed: false,
       status: callerIdentity.status || 401,
-      body: { ok: false, auth_required: true, restricted: true, error: callerIdentity.error },
+      body: { ok: false, auth_required: true, restricted: record.access === 'restricted', invite: record.access === 'invite', error: callerIdentity.error },
     };
   }
 
-  const verifiedPersonal = await getVerifiedHandle(env?.SHARES_KV, callerIdentity.hash);
-  const callerHandles = [];
-  if (verifiedPersonal?.username) callerHandles.push(verifiedPersonal.username);
-  if (callerIdentity.username) callerHandles.push(callerIdentity.username);
+  const { verifiedPersonal, displayUsername, handles } = await resolveCallerDisplay(callerIdentity, env);
+
+  // Invite link mode (either approval-required or auto-approve "Approval not needed")
+  if (record.access === 'invite') {
+    const approvedList = Array.isArray(record.approved_users) ? record.approved_users : [];
+    const deniedList = Array.isArray(record.denied_users) ? record.denied_users : [];
+    const pendingList = Array.isArray(record.pending_requests) ? record.pending_requests : [];
+
+    // Check uncached kv.list() approval/denial/request markers first (avoids 60s KV get() staleness).
+    const [approvedMarker, deniedMarker, reqMarker] = await Promise.all([
+      kvHasUncachedPrefix(env?.SHARES_KV, `share_approved:${record.id}:${callerIdentity.hash}`),
+      kvHasUncachedPrefix(env?.SHARES_KV, `share_denied:${record.id}:${callerIdentity.hash}`),
+      kvHasUncachedPrefix(env?.SHARES_KV, `share_req:${record.id}:${callerIdentity.hash}`),
+    ]);
+
+    if (approvedMarker || approvedList.some((a) => a.hash === callerIdentity.hash)) {
+      return { allowed: true, isOwner: false };
+    }
+
+    // Check if owner toggled to "Approval not needed" (also via uncached marker).
+    const autoMarker = await kvHasUncachedPrefix(env?.SHARES_KV, `share_auto:${record.id}`);
+    const requireApproval = autoMarker ? false : (record.require_approval !== false);
+
+    if (!requireApproval) {
+      if (deniedMarker || deniedList.some((d) => d.hash === callerIdentity.hash)) {
+        return {
+          allowed: false,
+          status: 403,
+          body: {
+            ok: false,
+            invite: true,
+            invite_status: 'denied',
+            shared_by: record.owner_username || '',
+            file_name: record.meta?.file_name || '',
+            error: `Access to this invite link was revoked by @${record.owner_username || 'the owner'}.`,
+          },
+        };
+      }
+      // Auto-approve this user and add to their Shared with me inbox!
+      const now = new Date().toISOString();
+      const nextApproved = [
+        ...approvedList.filter((a) => a.hash !== callerIdentity.hash),
+        { hash: callerIdentity.hash, username: displayUsername, handles, approved_at: now },
+      ].slice(-200);
+      const updated = {
+        ...record,
+        approved_users: nextApproved,
+        pending_requests: pendingList.filter((p) => p.hash !== callerIdentity.hash),
+      };
+      const kvOpts = remainingShareKvOptions(record);
+      await Promise.all([
+        env.SHARES_KV.put(`share:${record.id}`, JSON.stringify(updated), kvOpts),
+        env.SHARES_KV.put(`share_approved:${record.id}:${callerIdentity.hash}`, '1', {
+          ...(kvOpts || {}),
+          metadata: { username: displayUsername, approved_at: now },
+        }),
+        ...handles.map((h) => addInboxEntry(env.SHARES_KV, h, record.id)),
+      ]);
+      return { allowed: true, isOwner: false };
+    }
+
+    if (deniedMarker || deniedList.some((d) => d.hash === callerIdentity.hash)) {
+      return {
+        allowed: false,
+        status: 403,
+        body: {
+          ok: false,
+          invite: true,
+          invite_status: 'denied',
+          shared_by: record.owner_username || '',
+          file_name: record.meta?.file_name || '',
+          error: `Your access request was declined by @${record.owner_username || 'the owner'}.`,
+        },
+      };
+    }
+
+    if (reqMarker || pendingList.some((p) => p.hash === callerIdentity.hash)) {
+      return {
+        allowed: false,
+        status: 403,
+        body: {
+          ok: false,
+          invite: true,
+          invite_status: 'pending',
+          shared_by: record.owner_username || '',
+          file_name: record.meta?.file_name || '',
+          error: `Access requested. Waiting for @${record.owner_username || 'the owner'} to approve…`,
+        },
+      };
+    }
+
+    return {
+      allowed: false,
+      status: 403,
+      body: {
+        ok: false,
+        invite: true,
+        invite_status: 'can_request',
+        shared_by: record.owner_username || '',
+        file_name: record.meta?.file_name || '',
+        error: `This invite link from @${record.owner_username || 'the owner'} requires approval before you can open the file.`,
+      },
+    };
+  }
 
   const allowedList = Array.isArray(record.allowed_users) ? record.allowed_users : [];
-  if (callerHandles.some((h) => allowedList.includes(h))) {
+  if (handles.some((h) => allowedList.includes(h))) {
     return { allowed: true, isOwner: false };
   }
 
@@ -995,6 +1143,259 @@ async function authorizeShareAccess(request, record, env) {
       error: `This file was not shared with ${shownHandle}.${verifyHint}`,
     },
   };
+}
+
+async function handleShareRequest(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Sign in with your bot first.' }, 401, corsHeaders);
+  }
+  const caller = await verifyBotIdentity(token);
+  if (!caller.ok) {
+    return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
+  }
+
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'This invite link has expired or been revoked.' }, 404, corsHeaders);
+  }
+  if (record.access !== 'invite') {
+    return jsonResponse({ ok: false, error: 'This link is not an invite share.' }, 400, corsHeaders);
+  }
+  if (record.owner_hash === caller.hash) {
+    return jsonResponse({ ok: true, status: 'approved' }, 200, corsHeaders);
+  }
+
+  const { displayUsername, handles } = await resolveCallerDisplay(caller, env);
+  const approvedList = Array.isArray(record.approved_users) ? record.approved_users : [];
+  const deniedList = Array.isArray(record.denied_users) ? record.denied_users : [];
+  const pendingList = Array.isArray(record.pending_requests) ? record.pending_requests : [];
+
+  const [approvedMarker, deniedMarker] = await Promise.all([
+    kvHasUncachedPrefix(env.SHARES_KV, `share_approved:${shareId}:${caller.hash}`),
+    kvHasUncachedPrefix(env.SHARES_KV, `share_denied:${shareId}:${caller.hash}`),
+  ]);
+  if (approvedMarker || approvedList.some((a) => a.hash === caller.hash)) {
+    return jsonResponse({ ok: true, status: 'approved' }, 200, corsHeaders);
+  }
+  if (deniedMarker || deniedList.some((d) => d.hash === caller.hash)) {
+    return jsonResponse({ ok: false, invite_status: 'denied', error: 'Your access request was declined by the owner.' }, 403, corsHeaders);
+  }
+
+  const kvOpts = remainingShareKvOptions(record);
+  const now = new Date().toISOString();
+
+  // If owner switched to "Approval not needed", auto-approve immediately!
+  const autoMarker = await kvHasUncachedPrefix(env.SHARES_KV, `share_auto:${shareId}`);
+  if (autoMarker || record.require_approval === false) {
+    const updated = {
+      ...record,
+      approved_users: [
+        ...approvedList.filter((a) => a.hash !== caller.hash),
+        { hash: caller.hash, username: displayUsername, handles, approved_at: now },
+      ].slice(-200),
+      pending_requests: pendingList.filter((p) => p.hash !== caller.hash),
+    };
+    await Promise.all([
+      env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(updated), kvOpts),
+      env.SHARES_KV.put(`share_approved:${shareId}:${caller.hash}`, '1', {
+        ...(kvOpts || {}),
+        metadata: { username: displayUsername, approved_at: now },
+      }),
+      ...handles.map((h) => addInboxEntry(env.SHARES_KV, h, shareId)),
+    ]);
+    return jsonResponse({ ok: true, status: 'approved' }, 200, corsHeaders);
+  }
+
+  const entry = { hash: caller.hash, username: displayUsername, handles, requested_at: now };
+  const nextPending = [...pendingList.filter((p) => p.hash !== caller.hash), entry].slice(-100);
+  const updated = { ...record, pending_requests: nextPending };
+
+  await Promise.all([
+    env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(updated), kvOpts),
+    env.SHARES_KV.put(`share_req:${shareId}:${caller.hash}`, '1', {
+      ...(kvOpts || {}),
+      metadata: { hash: caller.hash, username: displayUsername, handles, requested_at: now },
+    }),
+  ]);
+  return jsonResponse({ ok: true, status: 'pending', username: displayUsername }, 200, corsHeaders);
+}
+
+async function handleShareApprove(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const callerHash = await sha256Hex(token);
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'Share not found or expired' }, 404, corsHeaders);
+  }
+  if (record.owner_hash !== callerHash) {
+    return jsonResponse({ ok: false, error: 'Only the owner can manage invite approvals.' }, 403, corsHeaders);
+  }
+  if (record.access !== 'invite') {
+    return jsonResponse({ ok: false, error: 'This share is not an invite link.' }, 400, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+  const requesterHash = String(body?.requester_hash || '').trim();
+  const action = body?.action === 'deny' ? 'deny' : 'approve';
+  if (!requesterHash || requesterHash.length > 128) {
+    return jsonResponse({ ok: false, error: 'requester_hash is required' }, 400, corsHeaders);
+  }
+
+  // Merge any uncached pending request metadata if record.pending_requests lagged behind KV get() cache.
+  const pendingList = Array.isArray(record.pending_requests) ? [...record.pending_requests] : [];
+  const approvedList = Array.isArray(record.approved_users) ? [...record.approved_users] : [];
+  const deniedList = Array.isArray(record.denied_users) ? [...record.denied_users] : [];
+
+  const reqMarker = await kvHasUncachedPrefix(env.SHARES_KV, `share_req:${shareId}:${requesterHash}`);
+  const existingEntry =
+    pendingList.find((p) => p.hash === requesterHash) ||
+    approvedList.find((a) => a.hash === requesterHash) ||
+    deniedList.find((d) => d.hash === requesterHash) ||
+    (reqMarker?.metadata ? {
+      hash: requesterHash,
+      username: reqMarker.metadata.username || 'user',
+      handles: Array.isArray(reqMarker.metadata.handles) ? reqMarker.metadata.handles : [],
+    } : { hash: requesterHash, username: String(body?.username || 'user'), handles: [] });
+
+  const handles = Array.isArray(existingEntry.handles) && existingEntry.handles.length
+    ? existingEntry.handles
+    : (normalizeUsername(existingEntry.username) ? [normalizeUsername(existingEntry.username)] : []);
+  const now = new Date().toISOString();
+  const kvOpts = remainingShareKvOptions(record);
+
+  const nextPending = pendingList.filter((p) => p.hash !== requesterHash);
+  let nextApproved = approvedList.filter((a) => a.hash !== requesterHash);
+  let nextDenied = deniedList.filter((d) => d.hash !== requesterHash);
+
+  const ops = [env.SHARES_KV.delete(`share_req:${shareId}:${requesterHash}`)];
+  if (action === 'approve') {
+    nextApproved.push({ hash: requesterHash, username: existingEntry.username || 'user', handles, approved_at: now });
+    ops.push(
+      env.SHARES_KV.put(`share_approved:${shareId}:${requesterHash}`, '1', {
+        ...(kvOpts || {}),
+        metadata: { username: existingEntry.username || 'user', approved_at: now },
+      }),
+      env.SHARES_KV.delete(`share_denied:${shareId}:${requesterHash}`),
+      ...handles.map((h) => addInboxEntry(env.SHARES_KV, h, shareId))
+    );
+  } else {
+    nextDenied.push({ hash: requesterHash, username: existingEntry.username || 'user', handles, denied_at: now });
+    ops.push(
+      env.SHARES_KV.put(`share_denied:${shareId}:${requesterHash}`, '1', {
+        ...(kvOpts || {}),
+        metadata: { username: existingEntry.username || 'user', denied_at: now },
+      }),
+      env.SHARES_KV.delete(`share_approved:${shareId}:${requesterHash}`),
+      ...handles.map((h) => removeInboxEntry(env.SHARES_KV, h, shareId))
+    );
+  }
+
+  const updated = {
+    ...record,
+    pending_requests: nextPending,
+    approved_users: nextApproved.slice(-200),
+    denied_users: nextDenied.slice(-200),
+  };
+  ops.push(env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(updated), kvOpts));
+  await Promise.all(ops);
+
+  return jsonResponse({ ok: true, share: publicShareView(updated, true) }, 200, corsHeaders);
+}
+
+async function handleShareSettings(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const callerHash = await sha256Hex(token);
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'Share not found or expired' }, 404, corsHeaders);
+  }
+  if (record.owner_hash !== callerHash) {
+    return jsonResponse({ ok: false, error: 'Only the owner can update share settings.' }, 403, corsHeaders);
+  }
+  if (record.access !== 'invite') {
+    return jsonResponse({ ok: false, error: 'Approval settings apply only to invite links.' }, 400, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+  const requireApproval = body?.require_approval !== false;
+  const kvOpts = remainingShareKvOptions(record);
+  const now = new Date().toISOString();
+
+  let nextPending = Array.isArray(record.pending_requests) ? [...record.pending_requests] : [];
+  const nextApproved = Array.isArray(record.approved_users) ? [...record.approved_users] : [];
+  const ops = [];
+
+  if (!requireApproval) {
+    ops.push(env.SHARES_KV.put(`share_auto:${shareId}`, '1', kvOpts));
+    // Auto-approve any currently pending requests when switching to "Approval not needed".
+    for (const p of nextPending) {
+      if (!nextApproved.some((a) => a.hash === p.hash)) {
+        nextApproved.push({ hash: p.hash, username: p.username || 'user', handles: p.handles || [], approved_at: now });
+      }
+      const handles = Array.isArray(p.handles) && p.handles.length
+        ? p.handles
+        : (normalizeUsername(p.username) ? [normalizeUsername(p.username)] : []);
+      ops.push(
+        env.SHARES_KV.delete(`share_req:${shareId}:${p.hash}`),
+        env.SHARES_KV.put(`share_approved:${shareId}:${p.hash}`, '1', {
+          ...(kvOpts || {}),
+          metadata: { username: p.username || 'user', approved_at: now },
+        }),
+        ...handles.map((h) => addInboxEntry(env.SHARES_KV, h, shareId))
+      );
+    }
+    nextPending = [];
+  } else {
+    ops.push(env.SHARES_KV.delete(`share_auto:${shareId}`));
+  }
+
+  const updated = {
+    ...record,
+    require_approval: requireApproval,
+    pending_requests: nextPending,
+    approved_users: nextApproved.slice(-200),
+  };
+  ops.push(env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(updated), kvOpts));
+  await Promise.all(ops);
+
+  return jsonResponse({ ok: true, share: publicShareView(updated, true) }, 200, corsHeaders);
 }
 
 async function handleShareGet(request, shareId, env, corsHeaders) {
@@ -1735,8 +2136,15 @@ async function handleShareDelete(request, shareId, env, corsHeaders) {
 
   await env.SHARES_KV.delete(`share:${shareId}`);
   await removeOwnerShareId(env.SHARES_KV, callerHash, shareId);
-  if (Array.isArray(record.allowed_users) && record.allowed_users.length) {
-    await Promise.all(record.allowed_users.map((u) => removeInboxEntry(env.SHARES_KV, u, shareId)));
+  const cleanupHandles = new Set(Array.isArray(record.allowed_users) ? record.allowed_users : []);
+  if (Array.isArray(record.approved_users)) {
+    for (const a of record.approved_users) {
+      if (Array.isArray(a.handles)) a.handles.forEach((h) => cleanupHandles.add(h));
+      else if (normalizeUsername(a.username)) cleanupHandles.add(normalizeUsername(a.username));
+    }
+  }
+  if (cleanupHandles.size) {
+    await Promise.all([...cleanupHandles].map((u) => removeInboxEntry(env.SHARES_KV, u, shareId)));
   }
 
   return jsonResponse({ ok: true, revoked: shareId }, 200, corsHeaders);
@@ -1761,7 +2169,23 @@ async function handleSharesMine(request, env, corsHeaders) {
   for (let i = 0; i < ids.length; i++) {
     const rec = records[i];
     if (rec && !isExpired(rec) && rec.owner_hash === ownerHash) {
-      live.push(publicShareView(rec, true));
+      const view = publicShareView(rec, true);
+      // Merge uncached pending request markers so newly requested invite approvals appear immediately.
+      if (rec.access === 'invite' && typeof env.SHARES_KV.list === 'function') {
+        try {
+          const reqs = await env.SHARES_KV.list({ prefix: `share_req:${rec.id}:`, limit: 100 });
+          const byHash = new Map((view.pending_requests || []).map((p) => [p.hash, p]));
+          const approvedHashes = new Set((view.approved_users || []).map((a) => a.hash));
+          for (const k of reqs?.keys || []) {
+            const m = k.metadata;
+            if (m?.hash && !approvedHashes.has(m.hash) && !byHash.has(m.hash)) {
+              byHash.set(m.hash, { hash: m.hash, username: m.username || 'user', requested_at: m.requested_at || '' });
+            }
+          }
+          view.pending_requests = [...byHash.values()];
+        } catch (err) {}
+      }
+      live.push(view);
       liveIds.push(ids[i]);
     }
   }
@@ -1804,8 +2228,16 @@ async function handleSharesInbox(request, env, corsHeaders) {
     const liveIds = [];
     for (let i = 0; i < ids.length; i++) {
       const rec = records[i];
-      if (rec && !isExpired(rec) && rec.access === 'restricted' &&
-          Array.isArray(rec.allowed_users) && rec.allowed_users.includes(handle)) {
+      if (!rec || isExpired(rec)) continue;
+      const isRestrictedMatch = rec.access === 'restricted' &&
+        Array.isArray(rec.allowed_users) && rec.allowed_users.includes(handle);
+      let isInviteMatch = false;
+      if (rec.access === 'invite') {
+        const inList = Array.isArray(rec.approved_users) && rec.approved_users.some((a) => a.hash === caller.hash);
+        const marker = inList ? true : Boolean(await kvHasUncachedPrefix(env.SHARES_KV, `share_approved:${rec.id}:${caller.hash}`));
+        isInviteMatch = marker;
+      }
+      if (isRestrictedMatch || isInviteMatch) {
         liveIds.push(ids[i]);
         if (!liveMap.has(rec.id)) liveMap.set(rec.id, publicShareView(rec, rec.owner_hash === caller.hash));
       }
@@ -2065,6 +2497,15 @@ export default {
       }
       if (rest.length === 2 && rest[1] === 'stream') {
         return handleShareStream(request, shareId, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'request') {
+        return handleShareRequest(request, shareId, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'approve') {
+        return handleShareApprove(request, shareId, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'settings') {
+        return handleShareSettings(request, shareId, env, cors.headers);
       }
       return jsonResponse({ ok: false, error: 'Not found' }, 404, cors.headers);
     }
