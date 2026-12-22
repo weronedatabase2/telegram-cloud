@@ -37,7 +37,7 @@ const els = {
   promptModal: $('prompt-modal'), promptForm: $('prompt-form'), promptTitle: $('prompt-title'),
   promptLabel: $('prompt-label'), promptInput: $('prompt-input'), promptError: $('prompt-error'),
   btnPromptCancel: $('btn-prompt-cancel'), btnPromptConfirm: $('btn-prompt-confirm'),
-  moveModal: $('move-modal'), moveForm: $('move-form'), moveDesc: $('move-desc'), moveOptions: $('move-options'),
+  moveModal: $('move-modal'), moveForm: $('move-form'), moveTitle: $('move-title'), moveDesc: $('move-desc'), moveOptions: $('move-options'),
   btnMoveCancel: $('btn-move-cancel'), btnMoveConfirm: $('btn-move-confirm'),
   deleteModal: $('delete-modal'), deleteDesc: $('delete-desc'), btnDeleteCancel: $('btn-delete-cancel'), btnDeleteConfirm: $('btn-delete-confirm'),
   shareModal: $('share-modal'), shareForm: $('share-form'), shareModalFile: $('share-modal-file'),
@@ -281,6 +281,7 @@ const ICONS = {
   link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   pencil: '<path d="m4 20 1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1Z"/><path d="m13.5 7.5 3 3"/>',
   move: '<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18.5H5a1.5 1.5 0 0 1-1.5-1.5v-9.5Z"/><path d="M12 11v5m0 0 2-2m-2 2-2-2"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   trash: '<path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-1 13H7L6 7M10 11v6M14 11v6"/>',
   eye: '<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="3"/>',
   logout: '<path d="M15 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3M10 8l-4 4 4 4M6 12h11"/>',
@@ -1307,8 +1308,28 @@ async function deleteTelegramMessageIds(chatId, rawIds) {
   await Promise.all(Array.from({ length: Math.min(DELETE_BATCH_CONCURRENCY, batches.length) }, () => runBatchWorker()));
 }
 
+function collectFileMessageRefs(file) {
+  const refs = [];
+  if (!file) return refs;
+  const chatId = String(file.chat_id || state.storageChatId || '').trim();
+  if (!chatId) return refs;
+  if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
+    for (const m of file.chunk_manifest) {
+      if (m?.telegram_message_id) refs.push(`${chatId}:${Number(m.telegram_message_id)}`);
+    }
+  } else if (file.message_id) {
+    refs.push(`${chatId}:${Number(file.message_id)}`);
+  }
+  return refs;
+}
+
 async function deleteTelegramMessages(fileOrFiles) {
   const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
+  // Protect Telegram messages still referenced by any remaining copied file in state.files.
+  const stillReferenced = new Set();
+  for (const remaining of state.files) {
+    for (const ref of collectFileMessageRefs(remaining)) stillReferenced.add(ref);
+  }
   const byChat = new Map();
   for (const file of files) {
     if (!file) continue;
@@ -1318,9 +1339,11 @@ async function deleteTelegramMessages(fileOrFiles) {
     const bucket = byChat.get(chatId);
     if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
       for (const m of file.chunk_manifest) {
-        if (m?.telegram_message_id) bucket.push(m.telegram_message_id);
+        if (m?.telegram_message_id && !stillReferenced.has(`${chatId}:${Number(m.telegram_message_id)}`)) {
+          bucket.push(m.telegram_message_id);
+        }
       }
-    } else if (file.message_id) {
+    } else if (file.message_id && !stillReferenced.has(`${chatId}:${Number(file.message_id)}`)) {
       bucket.push(file.message_id);
     }
   }
@@ -1368,6 +1391,115 @@ async function backendMoveFile(id, folderPath) {
   return { ok: true, id, folder_path: target };
 }
 
+function appendCopySuffix(name, n) {
+  const suffix = n === 1 ? ' (Copy)' : ` (Copy ${n})`;
+  const dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1) {
+    return `${name.slice(0, dot)}${suffix}${name.slice(dot)}`;
+  }
+  return `${name}${suffix}`;
+}
+
+function nextCopyFileName(fileName, targetFolder) {
+  const existing = new Set(
+    state.files
+      .filter((f) => (f.folder_path || '') === targetFolder)
+      .map((f) => String(f.file_name || '').toLowerCase())
+  );
+  let n = 1;
+  let candidate = appendCopySuffix(fileName, n);
+  while (existing.has(candidate.toLowerCase())) {
+    n++;
+    candidate = appendCopySuffix(fileName, n);
+  }
+  return candidate;
+}
+
+function nextCopyFolderPath(folderPath, targetParent) {
+  const name = baseName(folderPath);
+  const sameParent = parentPath(folderPath) === targetParent;
+  const known = knownFolderPaths();
+  const knownLower = new Set([...known].map((p) => p.toLowerCase()));
+  if (!sameParent) {
+    const direct = joinPath(targetParent, name);
+    if (!knownLower.has(direct.toLowerCase())) return direct;
+  }
+  let n = 1;
+  while (true) {
+    const suffix = n === 1 ? ' (Copy)' : ` (Copy ${n})`;
+    const candidate = joinPath(targetParent, `${name}${suffix}`);
+    if (!knownLower.has(candidate.toLowerCase())) return candidate;
+    n++;
+  }
+}
+
+function cloneFileRecord(file, { fileName, folderPath }) {
+  return {
+    id: makeId(),
+    file_name: fileName,
+    folder_path: folderPath,
+    file_id: file.file_id || '',
+    file_size: Number(file.file_size) || 0,
+    mime_type: file.mime_type || 'application/octet-stream',
+    message_id: file.message_id || 0,
+    chat_id: file.chat_id || String(state.storageChatId || ''),
+    uploaded_at: nowIso(),
+    chunk_count: Number(file.chunk_count) || 0,
+    chunk_manifest: Array.isArray(file.chunk_manifest)
+      ? file.chunk_manifest.map((m) => ({ ...m }))
+      : null,
+  };
+}
+
+async function backendCopyFile(id, folderPath) {
+  const target = cleanPath(folderPath || '');
+  if (target === null) return { ok: false, error: 'Invalid folder path.' };
+  const file = state.files.find((f) => f.id === id);
+  if (!file) return { ok: false, error: 'File not found.' };
+  const sameDir = (file.folder_path || '') === target;
+  const newName = sameDir ? nextCopyFileName(file.file_name, target) : file.file_name;
+  if (target) ensureFolderLocal(target);
+  const copy = cloneFileRecord(file, { fileName: newName, folderPath: target });
+  state.files.unshift(copy);
+  await syncIndexBestEffort();
+  return { ok: true, file: copy };
+}
+
+async function backendCopyFolder(sourcePath, targetParent) {
+  const src = cleanPath(sourcePath);
+  const destParent = cleanPath(targetParent || '');
+  if (!src || destParent === null) return { ok: false, error: 'Invalid folder path.' };
+  if (isUnder(destParent, src)) return { ok: false, error: 'A folder cannot be copied into itself.' };
+
+  const newRoot = nextCopyFolderPath(src, destParent);
+  const rewrite = (p) => newRoot + p.slice(src.length);
+  const now = nowIso();
+
+  const updatedFolders = [...state.folderRecords];
+  const existingSet = new Set(updatedFolders.map((f) => f.path));
+  const addFolder = (p) => {
+    if (p && !existingSet.has(p)) {
+      existingSet.add(p);
+      updatedFolders.push({ path: p, created_at: now });
+    }
+  };
+
+  addFolder(newRoot);
+  for (const p of knownFolderPaths()) {
+    if (isUnder(p, src)) addFolder(rewrite(p));
+  }
+  setFolderRecords(updatedFolders);
+
+  const filesUnder = state.files.filter((f) => f.folder_path && isUnder(f.folder_path, src));
+  const newFiles = filesUnder.map((f) => cloneFileRecord(f, {
+    fileName: f.file_name,
+    folderPath: rewrite(f.folder_path),
+  }));
+  if (newFiles.length) state.files.unshift(...newFiles);
+  await syncIndexBestEffort();
+  return { ok: true, new_path: newRoot, copied_files: newFiles.length };
+}
+
 async function backendRenameFile(id, newName) {
   const cleaned = cleanFileName(newName);
   if (!cleaned) return { ok: false, error: 'Invalid file name.' };
@@ -1375,8 +1507,11 @@ async function backendRenameFile(id, newName) {
   if (!file) return { ok: false, error: 'File not found.' };
   file.file_name = cleaned;
 
+  const myRefs = new Set(collectFileMessageRefs(file));
+  const sharesTelegramMessage = state.files.some((other) => other.id !== file.id && collectFileMessageRefs(other).some((r) => myRefs.has(r)));
+
   const chatId = file.chat_id || state.storageChatId;
-  if (chatId) {
+  if (chatId && !sharesTelegramMessage) {
     if (Array.isArray(file.chunk_manifest) && file.chunk_manifest.length) {
       if (file.chunk_manifest.length <= 5) {
         const total = file.chunk_manifest.length;
@@ -2604,6 +2739,7 @@ function showItemMenu(anchor, item) {
   items.push(
     { iconName: 'pencil', label: 'Rename', action: () => renamePrompt(item) },
     { iconName: 'move', label: 'Move to…', action: () => movePrompt(item) },
+    { iconName: 'copy', label: 'Copy to…', action: () => copyPrompt(item) },
     { iconName: 'trash', label: 'Delete', danger: true, action: () => deletePrompt(item) },
   );
   openMenu(anchor, items);
@@ -2674,24 +2810,38 @@ async function renamePrompt(item) {
     },
   });
 }
-function movePrompt(item) {
+let moveMode = 'move'; // 'move' | 'copy'
+
+function openDestinationModal(item, mode) {
   const isFolder = item.kind === 'folder';
+  const isCopy = mode === 'copy';
+  moveMode = isCopy ? 'copy' : 'move';
   moveAction = item;
   const currentParent = isFolder ? parentPath(item.path) : (item.folder_path || '');
   const options = ['', ...[...knownFolderPaths()].sort(byName)]
-    .filter((p) => p !== currentParent)
+    .filter((p) => (isCopy ? true : p !== currentParent))
     .filter((p) => !isFolder || !isUnder(p, item.path));
-  moveTarget = options.length ? options[0] : null;
+  moveTarget = options.length ? (isCopy && options.includes(currentParent) ? currentParent : options[0]) : null;
+
+  if (els.moveTitle) els.moveTitle.textContent = isCopy ? 'Copy to…' : 'Move to…';
+  els.btnMoveConfirm.textContent = isCopy ? 'Copy' : 'Move';
   els.moveDesc.textContent = isFolder ? item.name : item.file_name;
+
   if (options.length) {
-    els.moveOptions.innerHTML = options.map((p) => `<button type="button" role="radio" aria-checked="${p === moveTarget}" class="move-option ${p === moveTarget ? 'is-selected' : ''}" data-move-path="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(p ? p.replaceAll('/', ' / ') : 'My Drive')}</span></button>`).join('');
+    els.moveOptions.innerHTML = options.map((p) => {
+      const baseLabel = p ? p.replaceAll('/', ' / ') : 'My Drive';
+      const label = (isCopy && p === currentParent) ? `${baseLabel} (current folder)` : baseLabel;
+      return `<button type="button" role="radio" aria-checked="${p === moveTarget}" class="move-option ${p === moveTarget ? 'is-selected' : ''}" data-move-path="${esc(p)}">${folderSVG('size-6')}<span class="truncate">${esc(label)}</span></button>`;
+    }).join('');
     els.btnMoveConfirm.disabled = false;
   } else {
-    els.moveOptions.innerHTML = '<p class="px-2 py-4 text-sm text-[#80868b]">No other folders to move into yet. Create a folder first.</p>';
+    els.moveOptions.innerHTML = `<p class="px-2 py-4 text-sm text-[#80868b]">No other folders to ${isCopy ? 'copy' : 'move'} into yet. Create a folder first.</p>`;
     els.btnMoveConfirm.disabled = true;
   }
   showModal(els.moveModal);
 }
+function movePrompt(item) { openDestinationModal(item, 'move'); }
+function copyPrompt(item) { openDestinationModal(item, 'copy'); }
 els.moveOptions.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-move-path]'); if (!btn) return;
   moveTarget = btn.dataset.movePath;
@@ -2705,9 +2855,22 @@ els.btnMoveCancel.addEventListener('click', closeMove);
 els.moveModal.addEventListener('click', (e) => { if (e.target === els.moveModal) closeMove(); });
 els.moveForm.addEventListener('submit', async (e) => {
   e.preventDefault(); if (!moveAction || moveTarget === null) return;
-  setBusy(els.btnMoveConfirm, true, 'Moving…');
+  const isCopy = moveMode === 'copy';
+  setBusy(els.btnMoveConfirm, true, isCopy ? 'Copying…' : 'Moving…');
   try {
     const item = moveAction;
+    if (isCopy) {
+      if (item.kind === 'folder') {
+        const json = await backendCopyFolder(item.path, moveTarget);
+        if (!json.ok) { toast(json.error || 'Could not copy.'); return; }
+        closeMove(); renderAll(); toast(`Copied folder as “${baseName(json.new_path)}”`);
+      } else {
+        const json = await backendCopyFile(item.id, moveTarget);
+        if (!json.ok) { toast(json.error || 'Could not copy.'); return; }
+        closeMove(); renderAll(); toast(`Copied “${json.file.file_name}”`);
+      }
+      return;
+    }
     if (item.kind === 'folder') {
       const newPath = joinPath(moveTarget, baseName(item.path));
       if (knownFolderPaths().has(newPath)) { toast('That folder already exists there.'); return; }
