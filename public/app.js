@@ -47,7 +47,7 @@ const els = {
   btnShareCancel: $('btn-share-cancel'), btnShareCreate: $('btn-share-create'),
   shareExistingWrap: $('share-existing-wrap'), shareExistingList: $('share-existing-list'),
   verifyModal: $('verify-modal'), verifyLoading: $('verify-loading'), verifyReady: $('verify-ready'),
-  verifyLink: $('verify-link'), verifyStatus: $('verify-status'), verifyError: $('verify-error'),
+  verifyLink: $('verify-link'), verifyStatus: $('verify-status'), btnVerifyCopyCmd: $('btn-verify-copy-cmd'), verifyError: $('verify-error'),
   btnVerifyClose: $('btn-verify-close'),
   previewModal: $('preview-modal'), previewTitle: $('preview-title'), previewToolbar: $('preview-toolbar'),
   previewDownload: $('preview-download'), btnPreviewClose: $('btn-preview-close'),
@@ -868,18 +868,26 @@ function updateHandleUI() {
 }
 
 let verifyPollTimer = null;
+let verifyFocusCleanup = null;
+let activeVerifyCommand = '';
 function stopVerifyPolling() {
   if (verifyPollTimer) { clearInterval(verifyPollTimer); verifyPollTimer = null; }
+  if (verifyFocusCleanup) { verifyFocusCleanup(); verifyFocusCleanup = null; }
 }
 function closeVerifyModal() {
   stopVerifyPolling();
+  activeVerifyCommand = '';
   hideModal(els.verifyModal);
 }
 els.btnVerifyClose.addEventListener('click', closeVerifyModal);
 els.verifyModal.addEventListener('click', (e) => { if (e.target === els.verifyModal) closeVerifyModal(); });
+els.btnVerifyCopyCmd?.addEventListener('click', () => {
+  if (activeVerifyCommand) copyText(activeVerifyCommand, 'Copied! Paste & send it in the verifier bot chat.');
+});
 
 async function openVerifyModal({ onVerified = null } = {}) {
   stopVerifyPolling();
+  activeVerifyCommand = '';
   els.verifyLoading.hidden = false;
   els.verifyReady.hidden = true;
   els.verifyError.hidden = true;
@@ -895,36 +903,56 @@ async function openVerifyModal({ onVerified = null } = {}) {
   }
 
   els.verifyLink.href = res.deep_link;
+  activeVerifyCommand = `/start ${res.nonce}`;
   els.verifyReady.hidden = false;
 
   const nonce = res.nonce;
   const startedAt = Date.now();
-  verifyPollTimer = setInterval(async () => {
+  let checking = false;
+
+  const checkStatus = async () => {
+    if (checking) return;
     if (els.verifyModal.hidden || Date.now() - startedAt > 10 * 60 * 1000) {
       stopVerifyPolling();
       return;
     }
-    const st = await workerJson(`/verify/status?nonce=${encodeURIComponent(nonce)}`);
-    if (!st.ok) return;
-    if (st.status === 'verified' && st.username) {
-      stopVerifyPolling();
-      state.verifiedUsername = st.username;
-      updateHandleUI();
-      closeVerifyModal();
-      toast(`Verified as @${st.username}!`);
-      await fetchSharedLists();
-      if (state.mode === 'shared') renderSharedView();
-      if (onVerified) onVerified(st.username);
-    } else if (st.status === 'error') {
-      stopVerifyPolling();
-      els.verifyError.textContent = st.error || 'Verification failed.';
-      els.verifyError.hidden = false;
-    } else if (st.status === 'expired') {
-      stopVerifyPolling();
-      els.verifyError.textContent = 'Verification link expired. Close and try again.';
-      els.verifyError.hidden = false;
+    checking = true;
+    try {
+      const st = await workerJson(`/verify/status?nonce=${encodeURIComponent(nonce)}`);
+      if (!st.ok) return;
+      if (st.status === 'verified' && st.username) {
+        stopVerifyPolling();
+        state.verifiedUsername = st.username;
+        updateHandleUI();
+        closeVerifyModal();
+        toast(`Verified as @${st.username}!`);
+        await fetchSharedLists();
+        if (state.mode === 'shared') renderSharedView();
+        if (onVerified) onVerified(st.username);
+      } else if (st.status === 'error') {
+        stopVerifyPolling();
+        els.verifyError.textContent = st.error || 'Verification failed.';
+        els.verifyError.hidden = false;
+      } else if (st.status === 'expired') {
+        stopVerifyPolling();
+        els.verifyError.textContent = 'Verification link expired. Close and try again.';
+        els.verifyError.hidden = false;
+      }
+    } finally {
+      checking = false;
     }
-  }, 2000);
+  };
+
+  verifyPollTimer = setInterval(checkStatus, 2000);
+  const onReturn = () => {
+    if (document.visibilityState === 'visible') checkStatus();
+  };
+  document.addEventListener('visibilitychange', onReturn);
+  window.addEventListener('focus', checkStatus);
+  verifyFocusCleanup = () => {
+    document.removeEventListener('visibilitychange', onReturn);
+    window.removeEventListener('focus', checkStatus);
+  };
 }
 
 async function unlinkVerifiedHandle() {

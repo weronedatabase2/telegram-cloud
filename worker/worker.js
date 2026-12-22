@@ -44,10 +44,11 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.4.1';
+const VERSION = '2.4.2';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
+const WEBHOOK_SYNC_TTL_MS = 10 * 60 * 1000;
 const STREAM_KV_TTL_SECONDS = 4 * 3600;
 const STREAM_MAX_OPEN_RANGE = 4 * 1024 * 1024;   // 4 MiB cap for open-ended Range: bytes=start-
 const STREAM_MAX_FINITE_RANGE = 8 * 1024 * 1024; // 8 MiB cap for explicit Range: bytes=start-end
@@ -59,6 +60,7 @@ const MAX_EXPIRY_HOURS = 24 * 365;
 const identityCache = new Map();
 const filePathCache = new Map();
 const streamCache = new Map();
+let webhookSyncedAt = 0;
 
 function parseAllowedOrigins(env) {
   const raw = env && typeof env.ALLOWED_ORIGINS === 'string' ? env.ALLOWED_ORIGINS.trim() : '';
@@ -311,8 +313,10 @@ async function getVerifiedHandle(kv, ownerHash) {
 }
 
 async function sendVerifyBotMessage(verifyToken, chatId, text) {
+  const token = String(verifyToken || '').trim();
+  if (!token) return;
   try {
-    await fetch(`https://api.telegram.org/bot${verifyToken}/sendMessage`, {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text }),
@@ -320,13 +324,50 @@ async function sendVerifyBotMessage(verifyToken, chatId, text) {
   } catch (err) {}
 }
 
-async function handleVerifyStart(request, env, corsHeaders) {
+async function ensureVerifyWebhook(env, origin) {
+  const verifyToken = String(env?.VERIFY_BOT_TOKEN || '').trim();
+  if (!verifyToken) return { ok: false, error: 'VERIFY_BOT_TOKEN is not configured.' };
+  const webhookUrl = `${origin}/verify/webhook`;
+  const webhookSecret = String(env?.VERIFY_WEBHOOK_SECRET || '').trim();
+
+  if (webhookSyncedAt && Date.now() - webhookSyncedAt < WEBHOOK_SYNC_TTL_MS) {
+    return { ok: true };
+  }
+
+  const body = {
+    url: webhookUrl,
+    allowed_updates: ['message'],
+  };
+  if (webhookSecret) body.secret_token = webhookSecret;
+
+  let res;
+  try {
+    res = await fetch(`https://api.telegram.org/bot${verifyToken}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    return { ok: false, error: 'Could not reach Telegram to register the verification webhook.' };
+  }
+
+  let payload = {};
+  try { payload = await res.json(); } catch (err) {}
+  if (!res.ok || !payload.ok) {
+    return { ok: false, error: payload.description || 'Could not configure the Telegram verification webhook.' };
+  }
+  webhookSyncedAt = Date.now();
+  return { ok: true };
+}
+
+async function handleVerifyStart(request, url, env, corsHeaders) {
   const cfgErr = requireSharingConfigured(env, corsHeaders);
   if (cfgErr) return cfgErr;
   if (request.method !== 'POST') {
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
   }
-  if (!env.VERIFY_BOT_TOKEN) {
+  const verifyToken = String(env.VERIFY_BOT_TOKEN || '').trim();
+  if (!verifyToken) {
     return jsonResponse(
       { ok: false, error: 'Personal @username verification is not configured on this Worker yet.' },
       503,
@@ -343,9 +384,15 @@ async function handleVerifyStart(request, env, corsHeaders) {
     return jsonResponse({ ok: false, error: caller.error }, caller.status || 401, corsHeaders);
   }
 
-  const verifyBot = await verifyBotIdentity(env.VERIFY_BOT_TOKEN);
+  const [verifyBot, hook] = await Promise.all([
+    verifyBotIdentity(verifyToken),
+    ensureVerifyWebhook(env, url.origin),
+  ]);
   if (!verifyBot.ok || !verifyBot.rawUsername) {
     return jsonResponse({ ok: false, error: 'Could not reach the verification bot on Telegram.' }, 502, corsHeaders);
+  }
+  if (!hook.ok) {
+    return jsonResponse({ ok: false, error: hook.error }, 502, corsHeaders);
   }
 
   const nonce = `v_${randomShareId(22)}`;
@@ -377,12 +424,14 @@ async function handleVerifyWebhook(request, env) {
   if (request.method !== 'POST') {
     return new Response('Method not allowed', { status: 405 });
   }
-  if (!env?.SHARES_KV || !env?.VERIFY_BOT_TOKEN) {
+  const verifyToken = String(env?.VERIFY_BOT_TOKEN || '').trim();
+  if (!env?.SHARES_KV || !verifyToken) {
     return new Response('Not configured', { status: 503 });
   }
-  if (env.VERIFY_WEBHOOK_SECRET) {
-    const incomingSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-    if (incomingSecret !== env.VERIFY_WEBHOOK_SECRET) {
+  const expectedSecret = String(env.VERIFY_WEBHOOK_SECRET || '').trim();
+  if (expectedSecret) {
+    const incomingSecret = (request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '').trim();
+    if (incomingSecret !== expectedSecret) {
       return new Response('Forbidden', { status: 403 });
     }
   }
@@ -400,9 +449,9 @@ async function handleVerifyWebhook(request, env) {
 
   if (!text.startsWith('/start')) {
     await sendVerifyBotMessage(
-      env.VERIFY_BOT_TOKEN,
+      verifyToken,
       chatId,
-      'Open Telegram Cloud and tap "Verify my @username" to get a verification link.'
+      'Open Telegram Cloud and tap "Verify your @username" to get a verification link.'
     );
     return new Response('ok', { status: 200 });
   }
@@ -411,9 +460,9 @@ async function handleVerifyWebhook(request, env) {
   const nonce = parts[1] || '';
   if (!NONCE_RE.test(nonce)) {
     await sendVerifyBotMessage(
-      env.VERIFY_BOT_TOKEN,
+      verifyToken,
       chatId,
-      'Open Telegram Cloud and tap "Verify my @username" to link your Telegram handle.'
+      'Open Telegram Cloud and tap "Verify your @username" to link your Telegram handle.'
     );
     return new Response('ok', { status: 200 });
   }
@@ -422,7 +471,7 @@ async function handleVerifyWebhook(request, env) {
   const nonceRec = await kvReadJson(env.SHARES_KV, nonceKey, null);
   if (!nonceRec || !nonceRec.owner_hash) {
     await sendVerifyBotMessage(
-      env.VERIFY_BOT_TOKEN,
+      verifyToken,
       chatId,
       'That verification link has expired. Return to Telegram Cloud and tap Verify again.'
     );
@@ -442,7 +491,7 @@ async function handleVerifyWebhook(request, env) {
       { expirationTtl: 180 }
     );
     await sendVerifyBotMessage(
-      env.VERIFY_BOT_TOKEN,
+      verifyToken,
       chatId,
       'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then tap Verify again in Telegram Cloud.'
     );
@@ -492,7 +541,7 @@ async function handleVerifyWebhook(request, env) {
   );
 
   await sendVerifyBotMessage(
-    env.VERIFY_BOT_TOKEN,
+    verifyToken,
     chatId,
     `✅ Verified! Your Telegram handle @${rawUsername} is now linked to Telegram Cloud. You can return to the app.`
   );
@@ -1801,7 +1850,7 @@ export default {
     }
 
     if (path === '/verify/start') {
-      return handleVerifyStart(request, env, cors.headers);
+      return handleVerifyStart(request, url, env, cors.headers);
     }
     if (path === '/verify/status') {
       return handleVerifyStatus(request, url, env, cors.headers);
