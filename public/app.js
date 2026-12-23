@@ -1,11 +1,14 @@
 /* Telegram Cloud — Drive-style PWA powered by a Cloudflare Worker proxy & encrypted sharing */
 const $ = (id) => document.getElementById(id);
 const els = {
-  shareView: $('share-view'), btnShareHome: $('btn-share-home'),
+  shareView: $('share-view'), shareViewShell: $('share-view-shell'), shareViewTitle: $('share-view-title'), btnShareHome: $('btn-share-home'),
   shareViewLoading: $('share-view-loading'), shareViewCard: $('share-view-card'),
   shareFileIcon: $('share-file-icon'), shareFileName: $('share-file-name'),
   shareFileMeta: $('share-file-meta'), shareFileBadges: $('share-file-badges'),
+  shareFileActions: $('share-file-actions'),
   btnSharePreview: $('btn-share-preview'), btnShareDownload: $('btn-share-download'), btnShareSave: $('btn-share-save'),
+  shareFolderWrap: $('share-folder-wrap'), shareFolderCrumb: $('share-folder-crumb'),
+  btnShareFolderRefresh: $('btn-share-folder-refresh'), shareFolderList: $('share-folder-list'),
   shareViewError: $('share-view-error'), shareErrorMsg: $('share-error-msg'),
   btnShareRequest: $('btn-share-request'), btnShareCheckApproval: $('btn-share-check-approval'),
   btnShareSignin: $('btn-share-signin'), btnShareSwitch: $('btn-share-switch'), btnShareVerify: $('btn-share-verify'),
@@ -52,7 +55,7 @@ const els = {
   moveModal: $('move-modal'), moveForm: $('move-form'), moveTitle: $('move-title'), moveDesc: $('move-desc'), moveOptions: $('move-options'),
   btnMoveCancel: $('btn-move-cancel'), btnMoveConfirm: $('btn-move-confirm'),
   deleteModal: $('delete-modal'), deleteDesc: $('delete-desc'), btnDeleteCancel: $('btn-delete-cancel'), btnDeleteConfirm: $('btn-delete-confirm'),
-  shareModal: $('share-modal'), shareForm: $('share-form'), shareModalFile: $('share-modal-file'),
+  shareModal: $('share-modal'), shareForm: $('share-form'), shareModalTitle: $('share-modal-title'), shareModalFile: $('share-modal-file'),
   btnShareClose: $('btn-share-close'), shareUsersWrap: $('share-users-wrap'), shareUsersInput: $('share-users-input'),
   shareInviteWrap: $('share-invite-wrap'), shareNoApproval: $('share-no-approval'),
   shareExpiry: $('share-expiry'), shareModalError: $('share-modal-error'),
@@ -429,7 +432,8 @@ function setFolderRecords(records) {
     const p = cleanPath(typeof item === 'string' ? item : item?.path);
     if (!p || seen.has(p)) continue;
     seen.add(p);
-    clean.push({ path: p, created_at: (typeof item === 'object' && item?.created_at) || nowIso() });
+    const id = (typeof item === 'object' && item?.id) ? String(item.id) : makeId();
+    clean.push({ id, path: p, created_at: (typeof item === 'object' && item?.created_at) || nowIso() });
   }
   clean.sort((a, b) => a.path.localeCompare(b.path));
   state.folderRecords = clean;
@@ -438,12 +442,15 @@ function setFolderRecords(records) {
 
 function ensureFolderLocal(path) {
   const p = cleanPath(path);
-  if (!p) return;
-  if (!state.folderRecords.some((f) => f.path === p)) {
-    state.folderRecords.push({ path: p, created_at: nowIso() });
+  if (!p) return null;
+  let rec = state.folderRecords.find((f) => f.path === p);
+  if (!rec) {
+    rec = { id: makeId(), path: p, created_at: nowIso() };
+    state.folderRecords.push(rec);
     state.folderRecords.sort((a, b) => a.path.localeCompare(b.path));
     state.explicitFolders = state.folderRecords.map((f) => f.path);
   }
+  return rec;
 }
 
 /* ---------------- Telegram & Share API over Cloudflare Worker ---------------- */
@@ -676,6 +683,7 @@ function normalizeIndexPayload(payload, fallbackChatId) {
     const sharedRef = rawRef && typeof rawRef === 'object' && rawRef.share_id
       ? {
           share_id: String(rawRef.share_id).trim(),
+          item_id: rawRef.item_id ? String(rawRef.item_id).trim() : '',
           owner_username: String(rawRef.owner_username || ''),
           access: String(rawRef.access || 'anyone'),
         }
@@ -704,6 +712,7 @@ function normalizeIndexPayload(payload, fallbackChatId) {
     if (!p || seenPaths.has(p)) continue;
     seenPaths.add(p);
     folders.push({
+      id: (typeof item === 'object' && item?.id) ? String(item.id) : makeId(),
       path: p,
       created_at: String((typeof item === 'object' && item?.created_at) || nowIso()),
     });
@@ -762,6 +771,7 @@ function buildIndexPayload() {
       chunk_manifest: Array.isArray(f.chunk_manifest) && f.chunk_manifest.length ? f.chunk_manifest : null,
       shared_ref: f.shared_ref?.share_id ? {
         share_id: String(f.shared_ref.share_id),
+        item_id: f.shared_ref.item_id ? String(f.shared_ref.item_id) : '',
         owner_username: String(f.shared_ref.owner_username || ''),
         access: String(f.shared_ref.access || 'anyone'),
       } : null,
@@ -775,7 +785,7 @@ function buildIndexPayload() {
     storage_chat_id: String(state.storageChatId || ''),
     updated_at: nowIso(),
     files,
-    folders: state.folderRecords.map((f) => ({ path: f.path, created_at: f.created_at || '' })),
+    folders: state.folderRecords.map((f) => ({ id: f.id || makeId(), path: f.path, created_at: f.created_at || '' })),
     chat_messages: state.chatMessages.slice(-CHAT_MAX_MESSAGES),
   };
 }
@@ -1165,14 +1175,24 @@ function updateSharedBadge() {
   }
 }
 
-async function fetchSharedFileBlob(share, { onProgress = null, signal = null } = {}) {
+function shareFileChunkUrls(share, itemId = '') {
   const meta = share.meta || {};
   const chunkCount = Number(meta.chunk_count) || 0;
-  const headers = state.token ? { 'X-Bot-Token': state.token } : {};
   const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
-  const urls = chunkCount > 0
-    ? Array.from({ length: chunkCount }, (_, i) => `${baseUrl}?part=${i}`)
-    : [baseUrl];
+  const itemPart = itemId ? `item=${encodeURIComponent(itemId)}` : '';
+  if (chunkCount > 0) {
+    return Array.from({ length: chunkCount }, (_, i) => {
+      const qs = [itemPart, `part=${i}`].filter(Boolean).join('&');
+      return `${baseUrl}?${qs}`;
+    });
+  }
+  return [itemPart ? `${baseUrl}?${itemPart}` : baseUrl];
+}
+
+async function fetchSharedFileBlob(share, { itemId = '', onProgress = null, signal = null } = {}) {
+  const meta = share.meta || {};
+  const headers = state.token ? { 'X-Bot-Token': state.token } : {};
+  const urls = shareFileChunkUrls(share, itemId || share.item_id || '');
 
   const { blob } = await window.TGTransfers.runParallelDownload({
     urls,
@@ -1186,7 +1206,7 @@ async function fetchSharedFileBlob(share, { onProgress = null, signal = null } =
   return blob;
 }
 
-async function downloadSharedFile(share) {
+async function downloadSharedFile(share, itemId = '') {
   const meta = share.meta || {};
   const fileName = meta.file_name || 'shared-file';
   const fileSize = Number(meta.file_size) || 0;
@@ -1197,10 +1217,7 @@ async function downloadSharedFile(share) {
   if (save.mode === 'cancelled') return;
 
   const headers = state.token ? { 'X-Bot-Token': state.token } : {};
-  const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/file`;
-  const urls = chunkCount > 0
-    ? Array.from({ length: chunkCount }, (_, i) => `${baseUrl}?part=${i}`)
-    : [baseUrl];
+  const urls = shareFileChunkUrls(share, itemId || share.item_id || '');
 
   const row = createTransferRow({
     kind: 'download',
@@ -1239,18 +1256,21 @@ function isLinkedShareFile(file) {
 }
 
 // Instant Save to My Drive: links the shared file directly into your Drive index with zero re-uploading.
-async function saveSharedToMyDrive(share, triggerBtn = null) {
+async function saveSharedToMyDrive(share, triggerBtn = null, itemId = '') {
   if (!state.token || !state.storageChatId) {
     toast('Sign in and select a storage chat first to save to My Drive.');
     return false;
   }
   const meta = share.meta || {};
+  const resolvedItemId = String(itemId || share.item_id || '').trim();
   const fileName = cleanFileName(meta.file_name) || 'shared-file';
   const mimeType = meta.mime_type || 'application/octet-stream';
   const fileSize = Number(meta.file_size) || 0;
   const chunkCount = Number(meta.chunk_count) || 0;
 
-  const existing = state.files.find((f) => f.shared_ref?.share_id === share.id);
+  const existing = state.files.find((f) =>
+    f.shared_ref?.share_id === share.id && String(f.shared_ref?.item_id || '') === resolvedItemId
+  );
   if (existing) {
     toast(`“${existing.file_name}” is already in My Drive`);
     return true;
@@ -1272,6 +1292,7 @@ async function saveSharedToMyDrive(share, triggerBtn = null) {
       chunk_manifest: null,
       shared_ref: {
         share_id: String(share.id),
+        item_id: resolvedItemId,
         owner_username: String(share.owner_username || ''),
         access: String(share.access || 'anyone'),
       },
@@ -1300,6 +1321,7 @@ async function materializeLinkedFile(file) {
   const chunkCount = Number(file.chunk_count) || 0;
   const share = {
     id: file.shared_ref.share_id,
+    item_id: file.shared_ref.item_id || '',
     access: file.shared_ref.access || 'anyone',
     meta: {
       file_name: fileName,
@@ -1563,6 +1585,21 @@ async function backendCreateFolder(path) {
   return { ok: true, folder: { path: cleaned } };
 }
 
+async function syncShareNamesAfterRename({ fileId = '', folderId = '', newName = '' }) {
+  if (!state.token || !newName) return;
+  const matching = state.sharedMine.filter((s) =>
+    (fileId && s.file_internal_id === fileId) || (folderId && s.folder_id === folderId)
+  );
+  if (!matching.length) return;
+  await Promise.all(matching.map(async (s) => {
+    s.meta = { ...(s.meta || {}), file_name: newName };
+    await workerJson(`/share/${encodeURIComponent(s.id)}/meta`, {
+      method: 'POST',
+      jsonBody: { file_name: newName },
+    }).catch(() => {});
+  }));
+}
+
 async function backendRenameFolder(oldPath, newPath) {
   const oldP = cleanPath(oldPath);
   const newP = cleanPath(newPath);
@@ -1574,14 +1611,20 @@ async function backendRenameFolder(oldPath, newPath) {
     state.files.some((f) => f.folder_path && isUnder(f.folder_path, newP));
   if (destConflict) return { ok: false, error: 'A folder with that name already exists there.' };
 
+  const existingFolder = state.folderRecords.find((f) => f.path === oldP);
+  const rootFolderId = existingFolder?.id || makeId();
+
   const rewrite = (p) => newP + p.slice(oldP.length);
   for (const f of state.files) {
     if (f.folder_path && isUnder(f.folder_path, oldP)) f.folder_path = rewrite(f.folder_path);
   }
   const updatedFolders = state.folderRecords.map((f) => (isUnder(f.path, oldP) ? { ...f, path: rewrite(f.path) } : f));
-  if (!updatedFolders.some((f) => f.path === newP)) updatedFolders.push({ path: newP, created_at: nowIso() });
+  if (!updatedFolders.some((f) => f.path === newP)) updatedFolders.push({ id: rootFolderId, path: newP, created_at: nowIso() });
   setFolderRecords(updatedFolders);
-  await syncIndexBestEffort();
+  await Promise.all([
+    syncIndexBestEffort(),
+    syncShareNamesAfterRename({ folderId: rootFolderId, newName: baseName(newP) }),
+  ]);
   return { ok: true, old_path: oldP, new_path: newP };
 }
 
@@ -1741,7 +1784,10 @@ async function backendRenameFile(id, newName) {
       }).catch(() => {});
     }
   }
-  await syncIndexBestEffort();
+  await Promise.all([
+    syncIndexBestEffort(),
+    syncShareNamesAfterRename({ fileId: file.id, newName: cleaned }),
+  ]);
   return { ok: true, id, file_name: cleaned };
 }
 
@@ -1775,6 +1821,7 @@ async function createDriveStreamUrl(file) {
   if (isLinkedShareFile(file)) {
     return createShareStreamUrl({
       id: file.shared_ref.share_id,
+      item_id: file.shared_ref.item_id || '',
       access: file.shared_ref.access || 'anyone',
       meta: { file_name: file.file_name },
     });
@@ -1797,13 +1844,17 @@ async function createDriveStreamUrl(file) {
   return `${res.stream_url}/${safeName}`;
 }
 
-async function createShareStreamUrl(share) {
+async function createShareStreamUrl(share, itemId = '') {
+  const resolvedItem = String(itemId || share.item_id || '').trim();
   if (share.access === 'anyone') {
-    return `${WORKER_URL}/share/${encodeURIComponent(share.id)}/stream`;
+    const base = `${WORKER_URL}/share/${encodeURIComponent(share.id)}/stream`;
+    return resolvedItem ? `${base}?item=${encodeURIComponent(resolvedItem)}` : base;
   }
+  const body = { share_id: share.id };
+  if (resolvedItem) body.item_id = resolvedItem;
   const res = await workerJson('/stream/create', {
     method: 'POST',
-    jsonBody: { share_id: share.id },
+    jsonBody: body,
   });
   if (!res.ok || !res.stream_url) {
     throw new Error(res.error || 'Could not start shared media stream.');
@@ -1815,10 +1866,15 @@ async function createShareStreamUrl(share) {
 function driveChunkUrls(file) {
   if (isLinkedShareFile(file)) {
     const baseUrl = `${WORKER_URL}/share/${encodeURIComponent(file.shared_ref.share_id)}/file`;
+    const itemPart = file.shared_ref.item_id ? `item=${encodeURIComponent(file.shared_ref.item_id)}` : '';
     const count = Number(file.chunk_count) || 0;
-    return count > 0
-      ? Array.from({ length: count }, (_, i) => `${baseUrl}?part=${i}`)
-      : [baseUrl];
+    if (count > 0) {
+      return Array.from({ length: count }, (_, i) => {
+        const qs = [itemPart, `part=${i}`].filter(Boolean).join('&');
+        return `${baseUrl}?${qs}`;
+      });
+    }
+    return [itemPart ? `${baseUrl}?${itemPart}` : baseUrl];
   }
   const manifest = Array.isArray(file.chunk_manifest) && file.chunk_manifest.length
     ? [...file.chunk_manifest].sort((a, b) => (a.chunk_index || 0) - (b.chunk_index || 0))
@@ -1899,14 +1955,81 @@ async function downloadFile(file) {
 
 /* ---------------- Share Link Landing View (?share=<id>) ---------------- */
 let shareApprovalPollTimer = null;
+let activeShareFolderPath = '';
 function stopShareApprovalPolling() {
   if (shareApprovalPollTimer) { clearInterval(shareApprovalPollTimer); shareApprovalPollTimer = null; }
 }
 
-async function openShareLanding(shareId, { silent = false } = {}) {
+function renderSharedFolderExplorer() {
+  const share = state.activeShare;
+  const contents = share?.folder_contents;
+  if (!share || !contents || !els.shareFolderList) return;
+
+  const cur = activeShareFolderPath || '';
+  const allFolders = Array.isArray(contents.folders) ? contents.folders : [];
+  const allFiles = Array.isArray(contents.files) ? contents.files : [];
+
+  const rootName = contents.folder_name || share.meta?.file_name || 'Shared folder';
+  const parts = cur ? cur.split('/') : [];
+  let crumbHtml = `<button type="button" data-sf-crumb="" class="rounded-lg px-1.5 py-0.5 hover:bg-black/5 dark:hover:bg-white/10 ${parts.length ? 'opacity-70' : ''}">${esc(rootName)}</button>`;
+  parts.forEach((p, idx) => {
+    const sub = parts.slice(0, idx + 1).join('/');
+    crumbHtml += `<span class="opacity-40" aria-hidden="true">›</span><button type="button" data-sf-crumb="${esc(sub)}" class="rounded-lg px-1.5 py-0.5 hover:bg-black/5 dark:hover:bg-white/10 ${idx < parts.length - 1 ? 'opacity-70' : ''}">${esc(p)}</button>`;
+  });
+  if (els.shareFolderCrumb) els.shareFolderCrumb.innerHTML = crumbHtml;
+
+  const childFolders = allFolders
+    .filter((p) => parentPath(p) === cur)
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  const childFiles = allFiles
+    .filter((f) => (f.rel_folder || '') === cur)
+    .sort((a, b) => String(a.file_name || '').localeCompare(String(b.file_name || ''), undefined, { sensitivity: 'base' }));
+
+  if (!childFolders.length && !childFiles.length) {
+    els.shareFolderList.innerHTML = '<p class="px-4 py-12 text-center text-sm text-[#80868b]">This folder is empty.</p>';
+    return;
+  }
+
+  const rows = [];
+  for (const fp of childFolders) {
+    const count = allFiles.filter((f) => f.rel_folder && isUnder(f.rel_folder, fp)).length;
+    rows.push(`
+      <button type="button" data-sf-open-dir="${esc(fp)}" class="file-row flex w-full items-center gap-3 px-4 py-3 text-left">
+        ${folderSVG('size-8')}
+        <span class="min-w-0 flex-1">
+          <span class="block truncate text-sm font-medium">${esc(baseName(fp))}</span>
+          <span class="block text-xs text-[#5f6368] dark:text-[#9aa0a6]">${count ? `${count} file${count === 1 ? '' : 's'}` : 'Empty folder'}</span>
+        </span>
+        <span class="text-xs text-[#80868b]">›</span>
+      </button>
+    `);
+  }
+  for (const f of childFiles) {
+    const canSave = Boolean(state.token && state.storageChatId);
+    rows.push(`
+      <div class="file-row flex flex-wrap items-center gap-2.5 px-4 py-3 sm:flex-nowrap">
+        <button type="button" data-sf-open-file="${esc(f.id)}" class="flex min-w-0 flex-1 items-center gap-3 text-left">
+          ${fileSVG(f, 'size-8')}
+          <span class="min-w-0 flex-1">
+            <span class="block truncate text-sm font-medium">${esc(f.file_name)}</span>
+            <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">${esc(formatSize(f.file_size))}${f.uploaded_at ? ` · ${esc(formatDate(f.uploaded_at))}` : ''}</span>
+          </span>
+        </button>
+        <div class="flex shrink-0 items-center gap-1.5">
+          ${canSave ? `<button type="button" data-sf-save-file="${esc(f.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save</button>` : ''}
+          <button type="button" data-sf-dl-file="${esc(f.id)}" class="viewer-chip">Download</button>
+        </div>
+      </div>
+    `);
+  }
+  els.shareFolderList.innerHTML = rows.join('');
+}
+
+async function openShareLanding(shareId, { silent = false, refresh = false } = {}) {
   stopShareApprovalPolling();
   state.pendingShareId = shareId;
   state.activeShare = null;
+  if (!refresh) activeShareFolderPath = '';
   els.setupView.hidden = true;
   els.tutorialVideo?.pause?.();
   els.appView.hidden = true;
@@ -1918,10 +2041,12 @@ async function openShareLanding(shareId, { silent = false } = {}) {
   }
   els.btnShareHome.textContent = state.token && state.storageChatId ? 'My Drive' : 'Sign in';
 
-  const res = await workerJson(`/share/${encodeURIComponent(shareId)}`);
+  const res = await workerJson(`/share/${encodeURIComponent(shareId)}${refresh ? '?refresh=1' : ''}`);
   els.shareViewLoading.hidden = true;
 
   if (!res.ok) {
+    els.shareViewShell?.classList.remove('max-w-3xl');
+    els.shareViewShell?.classList.add('max-w-lg');
     els.shareViewCard.hidden = true;
     els.shareViewError.hidden = false;
     const titleBit = res.file_name ? `“${res.file_name}” — ` : '';
@@ -1945,12 +2070,25 @@ async function openShareLanding(shareId, { silent = false } = {}) {
 
   const share = res.share;
   state.activeShare = share;
+  const isFolderShare = share.kind === 'folder' || share.meta?.kind === 'folder';
   const meta = share.meta || {};
-  document.title = `${meta.file_name || 'Shared file'} — Telegram Cloud`;
+  document.title = `${meta.file_name || (isFolderShare ? 'Shared folder' : 'Shared file')} — Telegram Cloud`;
 
-  els.shareFileIcon.innerHTML = fileSVG(meta, 'size-12');
-  els.shareFileName.textContent = meta.file_name || 'Shared file';
-  const bits = [formatSize(meta.file_size)];
+  if (els.shareViewTitle) els.shareViewTitle.textContent = isFolderShare ? 'Shared folder' : 'Shared file';
+  if (els.shareViewShell) {
+    els.shareViewShell.classList.toggle('max-w-3xl', isFolderShare);
+    els.shareViewShell.classList.toggle('max-w-lg', !isFolderShare);
+  }
+
+  els.shareFileIcon.innerHTML = isFolderShare ? folderSVG('size-12') : fileSVG(meta, 'size-12');
+  els.shareFileName.textContent = meta.file_name || (isFolderShare ? 'Shared folder' : 'Shared file');
+  const bits = [];
+  if (isFolderShare) {
+    const cnt = share.folder_contents?.files?.length ?? meta.file_count ?? 0;
+    bits.push(`${cnt} file${cnt === 1 ? '' : 's'} · Live folder`);
+  } else {
+    bits.push(formatSize(meta.file_size));
+  }
   if (share.owner_username) bits.push(`Shared by @${share.owner_username}`);
   els.shareFileMeta.textContent = bits.join(' · ');
 
@@ -1968,16 +2106,104 @@ async function openShareLanding(shareId, { silent = false } = {}) {
   }
   els.shareFileBadges.innerHTML = badges.join('');
 
-  const canPreview = isPreviewable(meta);
-  els.btnSharePreview.hidden = !canPreview;
-  if (state.token && state.storageChatId) {
-    els.btnShareSave.textContent = 'Save to My Drive';
+  if (isFolderShare) {
+    if (els.shareFileActions) els.shareFileActions.hidden = true;
+    if (els.shareFolderWrap) els.shareFolderWrap.hidden = false;
+    const liveFolders = share.folder_contents?.folders || [];
+    if (activeShareFolderPath && !liveFolders.includes(activeShareFolderPath)) activeShareFolderPath = '';
+    renderSharedFolderExplorer();
   } else {
-    els.btnShareSave.textContent = 'Sign in to Save to My Drive';
+    if (els.shareFileActions) els.shareFileActions.hidden = false;
+    if (els.shareFolderWrap) els.shareFolderWrap.hidden = true;
+    const canPreview = isPreviewable(meta);
+    els.btnSharePreview.hidden = !canPreview;
+    els.btnShareSave.textContent = (state.token && state.storageChatId) ? 'Save to My Drive' : 'Sign in to Save to My Drive';
   }
   els.shareViewError.hidden = true;
   els.shareViewCard.hidden = false;
 }
+
+els.shareFolderCrumb?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-sf-crumb]');
+  if (!btn) return;
+  activeShareFolderPath = btn.dataset.sfCrumb || '';
+  renderSharedFolderExplorer();
+});
+els.btnShareFolderRefresh?.addEventListener('click', async () => {
+  if (!state.activeShare) return;
+  setBusy(els.btnShareFolderRefresh, true, 'Refreshing…');
+  try { await openShareLanding(state.activeShare.id, { silent: true, refresh: true }); toast('Folder updated'); }
+  finally { setBusy(els.btnShareFolderRefresh, false); }
+});
+els.shareFolderList?.addEventListener('click', async (e) => {
+  const share = state.activeShare;
+  if (!share?.folder_contents) return;
+  const dirBtn = e.target.closest('[data-sf-open-dir]');
+  if (dirBtn) {
+    activeShareFolderPath = dirBtn.dataset.sfOpenDir || '';
+    renderSharedFolderExplorer();
+    return;
+  }
+  const allFiles = share.folder_contents.files || [];
+  const makeItemShare = (f) => ({
+    id: share.id,
+    item_id: f.id,
+    access: share.access,
+    owner_username: share.owner_username,
+    meta: f,
+  });
+
+  const openBtn = e.target.closest('[data-sf-open-file]');
+  if (openBtn) {
+    const f = allFiles.find((x) => x.id === openBtn.dataset.sfOpenFile);
+    if (!f) return;
+    const itemShare = makeItemShare(f);
+    if (isPreviewable(f)) {
+      let gallery = null;
+      if (window.TGViewer?.detectKind?.(f) === 'image') {
+        const curFiles = allFiles
+          .filter((x) => (x.rel_folder || '') === (activeShareFolderPath || '') && window.TGViewer.detectKind(x) === 'image')
+          .sort((a, b) => String(a.file_name || '').localeCompare(String(b.file_name || ''), undefined, { sensitivity: 'base' }));
+        const idx = curFiles.findIndex((x) => x.id === f.id);
+        if (curFiles.length > 1 && idx >= 0) {
+          gallery = {
+            index: idx,
+            items: curFiles.map((imgF) => {
+              const sObj = makeItemShare(imgF);
+              return {
+                file: imgF,
+                cacheKey: `share:${share.id}:${imgF.id}`,
+                blobFetcher: (onProgress, signal) => fetchSharedFileBlob(sObj, { itemId: imgF.id, onProgress, signal }),
+                onDownload: () => downloadSharedFile(sObj, imgF.id),
+              };
+            }),
+          };
+        }
+      }
+      openPreview(f, {
+        cacheKey: `share:${share.id}:${f.id}`,
+        blobFetcher: (onProgress, signal) => fetchSharedFileBlob(itemShare, { itemId: f.id, onProgress, signal }),
+        streamUrlFetcher: () => createShareStreamUrl(itemShare, f.id),
+        onDownload: () => downloadSharedFile(itemShare, f.id),
+        gallery,
+      });
+    } else {
+      downloadSharedFile(itemShare, f.id);
+    }
+    return;
+  }
+  const saveBtn = e.target.closest('[data-sf-save-file]');
+  if (saveBtn) {
+    const f = allFiles.find((x) => x.id === saveBtn.dataset.sfSaveFile);
+    if (f) await saveSharedToMyDrive(makeItemShare(f), saveBtn, f.id);
+    return;
+  }
+  const dlBtn = e.target.closest('[data-sf-dl-file]');
+  if (dlBtn) {
+    const f = allFiles.find((x) => x.id === dlBtn.dataset.sfDlFile);
+    if (f) downloadSharedFile(makeItemShare(f), f.id);
+  }
+});
 
 els.btnShareHome.addEventListener('click', () => {
   stopShareApprovalPolling();
@@ -2192,8 +2418,12 @@ async function handleInviteAdminClick(e) {
   return false;
 }
 
-function renderExistingSharesForFile(fileId) {
-  const existing = state.sharedMine.filter((s) => s.file_internal_id === fileId);
+function renderExistingSharesForTarget(target) {
+  if (!target) return;
+  const isFolder = target.kind === 'folder';
+  const existing = state.sharedMine.filter((s) =>
+    isFolder ? (s.folder_id && s.folder_id === target.folder_id) : (s.file_internal_id === target.id)
+  );
   els.shareExistingWrap.hidden = existing.length === 0;
   if (!existing.length) return;
   els.shareExistingList.innerHTML = existing.map((s) => {
@@ -2214,9 +2444,31 @@ function renderExistingSharesForFile(fileId) {
   }).join('');
 }
 
-async function openShareModal(file) {
-  shareModalFileObj = file;
-  els.shareModalFile.textContent = `${file.file_name} · ${formatSize(file.file_size)}`;
+function renderExistingSharesForFile(fileIdOrTarget) {
+  if (fileIdOrTarget && typeof fileIdOrTarget === 'object') {
+    return renderExistingSharesForTarget(fileIdOrTarget);
+  }
+  if (shareModalFileObj) return renderExistingSharesForTarget(shareModalFileObj);
+  return renderExistingSharesForTarget({ kind: 'file', id: fileIdOrTarget });
+}
+
+async function openShareModal(item) {
+  const isFolder = item?.kind === 'folder';
+  let target;
+  if (isFolder) {
+    const rec = ensureFolderLocal(item.path);
+    target = { kind: 'folder', path: item.path, name: item.name || baseName(item.path), folder_id: rec?.id || makeId() };
+  } else {
+    target = item;
+  }
+  shareModalFileObj = target;
+  if (els.shareModalTitle) els.shareModalTitle.textContent = isFolder ? 'Share folder' : 'Share file';
+  if (isFolder) {
+    const cnt = folderFileCount(target.path);
+    els.shareModalFile.textContent = `${target.name} · ${cnt} file${cnt === 1 ? '' : 's'} (live link)`;
+  } else {
+    els.shareModalFile.textContent = `${target.file_name} · ${formatSize(target.file_size)}`;
+  }
   els.shareModalError.hidden = true;
   els.shareResult.hidden = true;
   els.shareUsersInput.value = '';
@@ -2225,10 +2477,10 @@ async function openShareModal(file) {
   const anyoneRadio = els.shareForm.querySelector('input[name="share-access"][value="anyone"]');
   if (anyoneRadio) anyoneRadio.checked = true;
   updateShareAccessUI();
-  renderExistingSharesForFile(file.id);
+  renderExistingSharesForTarget(target);
   showModal(els.shareModal);
   await fetchSharedLists();
-  if (shareModalFileObj === file) renderExistingSharesForFile(file.id);
+  if (shareModalFileObj === target) renderExistingSharesForTarget(target);
 }
 
 function closeShareModal() {
@@ -2256,7 +2508,7 @@ els.shareExistingList.addEventListener('click', async (e) => {
     if (res.ok) {
       state.sharedMine = state.sharedMine.filter((s) => s.id !== id);
       updateSharedBadge();
-      if (shareModalFileObj) renderExistingSharesForFile(shareModalFileObj.id);
+      if (shareModalFileObj) renderExistingSharesForTarget(shareModalFileObj);
       if (state.mode === 'shared') renderSharedView();
       toast('Share link revoked');
     } else {
@@ -2269,7 +2521,8 @@ els.shareExistingList.addEventListener('click', async (e) => {
 els.shareForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!shareModalFileObj) return;
-  const file = shareModalFileObj;
+  const target = shareModalFileObj;
+  const isFolder = target.kind === 'folder';
   const access = els.shareForm.querySelector('input[name="share-access"]:checked')?.value || 'anyone';
   const allowedUsers = els.shareUsersInput.value.trim();
   const requireApproval = access === 'invite' ? !Boolean(els.shareNoApproval?.checked) : false;
@@ -2285,21 +2538,47 @@ els.shareForm.addEventListener('submit', async (e) => {
   setBusy(els.btnShareCreate, true, 'Creating…');
 
   try {
+    if (isFolder) {
+      const synced = await syncIndexBestEffort();
+      if (!synced.ok) {
+        els.shareModalError.textContent = synced.error || 'Could not sync folder index to Telegram.';
+        els.shareModalError.hidden = false;
+        return;
+      }
+    }
+
+    const body = isFolder
+      ? {
+          kind: 'folder',
+          folder_id: target.folder_id,
+          folder_path: target.path,
+          folder_name: target.name,
+          file_name: target.name,
+          storage_chat_id: String(state.storageChatId || ''),
+          access,
+          require_approval: requireApproval,
+          allowed_users: access === 'restricted' ? allowedUsers : [],
+          expires_in_hours: expiresInHours,
+        }
+      : {
+          kind: 'file',
+          file_internal_id: target.id,
+          file_name: target.file_name,
+          file_size: target.file_size,
+          mime_type: target.mime_type || 'application/octet-stream',
+          file_id: target.file_id || '',
+          storage_chat_id: String(state.storageChatId || ''),
+          chunk_count: Number(target.chunk_count) || 0,
+          chunk_manifest: target.chunk_manifest || null,
+          access,
+          require_approval: requireApproval,
+          allowed_users: access === 'restricted' ? allowedUsers : [],
+          expires_in_hours: expiresInHours,
+        };
+
     const res = await workerJson('/share/create', {
       method: 'POST',
-      jsonBody: {
-        file_internal_id: file.id,
-        file_name: file.file_name,
-        file_size: file.file_size,
-        mime_type: file.mime_type || 'application/octet-stream',
-        file_id: file.file_id || '',
-        chunk_count: Number(file.chunk_count) || 0,
-        chunk_manifest: file.chunk_manifest || null,
-        access,
-        require_approval: requireApproval,
-        allowed_users: access === 'restricted' ? allowedUsers : [],
-        expires_in_hours: expiresInHours,
-      },
+      jsonBody: body,
     });
     if (!res.ok) {
       els.shareModalError.textContent = res.error || 'Could not create share link.';
@@ -2310,7 +2589,7 @@ els.shareForm.addEventListener('submit', async (e) => {
     els.shareResultUrl.value = url;
     els.shareResult.hidden = false;
     state.sharedMine.unshift(res.share);
-    renderExistingSharesForFile(file.id);
+    renderExistingSharesForTarget(target);
     copyText(url, 'Share link created and copied!');
   } finally {
     setBusy(els.btnShareCreate, false);
@@ -2581,23 +2860,27 @@ function renderSharedView() {
   els.sharedList.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 divide-y divide-black/5 dark:divide-white/10">
     ${list.map((s) => {
       const meta = s.meta || {};
+      const isFolderShare = s.kind === 'folder' || meta.kind === 'folder';
+      const sizeBit = isFolderShare ? 'Live folder' : formatSize(meta.file_size);
       const sub = isInbox
-        ? `From @${s.owner_username || 'user'} · ${formatSize(meta.file_size)} · ${formatDate(s.created_at)}`
-        : `${describeShareAccess(s)} · ${formatSize(meta.file_size)} · ${formatExpiry(s.expires_at)}`;
+        ? `From @${s.owner_username || 'user'} · ${sizeBit} · ${formatDate(s.created_at)}`
+        : `${describeShareAccess(s)} · ${sizeBit} · ${formatExpiry(s.expires_at)}`;
       return `
         <div class="px-4 py-3">
           <div class="file-row flex flex-wrap items-center gap-3 sm:flex-nowrap">
             <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="${isInbox ? 'inbox' : 'mine'}">
-              ${fileSVG(meta, 'size-9')}
+              ${isFolderShare ? folderSVG('size-9') : fileSVG(meta, 'size-9')}
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || (isFolderShare ? 'Shared folder' : 'Shared file'))}</span>
                 <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">${esc(sub)}</span>
               </span>
             </button>
             <div class="flex shrink-0 items-center gap-1.5">
               ${isInbox
-                ? `<button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
-                   <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>`
+                ? (isFolderShare
+                    ? `<button type="button" data-open-share="${esc(s.id)}" data-share-list="inbox" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Open folder</button>`
+                    : `<button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
+                       <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>`)
                 : `<button type="button" data-copy-share-row="${esc(s.id)}" class="viewer-chip">Copy link</button>
                    <button type="button" data-revoke-share-row="${esc(s.id)}" class="viewer-chip !text-[#b3261e] dark:!text-[#f2b8b5]">Revoke</button>`}
             </div>
@@ -2617,6 +2900,14 @@ els.sharedList.addEventListener('click', async (e) => {
     const src = openBtn.dataset.shareList === 'mine' ? state.sharedMine : state.sharedInbox;
     const share = src.find((s) => s.id === openBtn.dataset.openShare);
     if (!share) return;
+    if (share.kind === 'folder' || share.meta?.kind === 'folder') {
+      openShareLanding(share.id);
+      return;
+    }
+    if (share.kind === 'folder' || share.meta?.kind === 'folder') {
+      openShareLanding(share.id);
+      return;
+    }
     if (isPreviewable(share.meta || {})) {
       let gallery = null;
       if (window.TGViewer?.detectKind?.(share.meta || {}) === 'image') {
@@ -2903,13 +3194,14 @@ function renderApprovalsView() {
         <div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
           ${approvedRows.map(({ share, user }) => {
             const meta = share.meta || {};
+            const isF = share.kind === 'folder' || meta.kind === 'folder';
             const modeText = share.require_approval === false ? 'Auto-approved' : 'Approved';
             return `
               <div class="flex flex-wrap items-center gap-3 px-4 py-3.5 sm:flex-nowrap">
                 <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(share.id)}" data-share-list="mine">
-                  ${fileSVG(meta, 'size-9')}
+                  ${isF ? folderSVG('size-9') : fileSVG(meta, 'size-9')}
                   <span class="min-w-0 flex-1">
-                    <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                    <span class="block truncate text-[15px] font-medium">${esc(meta.file_name || (isF ? 'Shared folder' : 'Shared file'))}</span>
                     <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">
                       <strong class="text-[#137333] dark:text-[#81c995]">@${esc(user.username || 'user')}</strong> · ${modeText}${user.approved_at ? ` · ${esc(formatDate(user.approved_at))}` : ''} · ${esc(formatExpiry(share.expires_at))}
                     </span>
@@ -2936,13 +3228,14 @@ function renderApprovalsView() {
           <div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
             ${inviteShares.map((s) => {
               const meta = s.meta || {};
+              const isF = s.kind === 'folder' || meta.kind === 'folder';
               return `
                 <div class="px-4 py-3">
                   <div class="flex flex-wrap items-center gap-3 sm:flex-nowrap">
                     <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="mine">
-                      ${fileSVG(meta, 'size-8')}
+                      ${isF ? folderSVG('size-8') : fileSVG(meta, 'size-8')}
                       <span class="min-w-0 flex-1">
-                        <span class="block truncate text-sm font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                        <span class="block truncate text-sm font-medium">${esc(meta.file_name || (isF ? 'Shared folder' : 'Shared file'))}</span>
                         <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">${esc(describeShareAccess(s))} · ${esc(formatExpiry(s.expires_at))}</span>
                       </span>
                     </button>
@@ -2975,26 +3268,29 @@ function renderApprovalsView() {
   els.approvalsList.innerHTML = `<div class="overflow-hidden rounded-2xl bg-white ring-1 ring-black/5 divide-y divide-black/5 dark:bg-[#1f1f1f] dark:ring-white/10 dark:divide-white/10">
     ${received.map((s) => {
       const meta = s.meta || {};
+      const isF = s.kind === 'folder' || meta.kind === 'folder';
       const isNew = newApprovalKeysOnVisit.has(approvalSeenId(s));
       const when = s.approved_at || s.created_at;
       const modeLabel = s.require_approval === false ? 'Auto-approved' : 'Approved';
       return `
         <div class="file-row flex flex-wrap items-center gap-3 px-4 py-3.5 sm:flex-nowrap">
           <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left" data-open-share="${esc(s.id)}" data-share-list="inbox">
-            ${fileSVG(meta, 'size-9')}
+            ${isF ? folderSVG('size-9') : fileSVG(meta, 'size-9')}
             <span class="min-w-0 flex-1">
               <span class="flex items-center gap-2">
-                <span class="truncate text-[15px] font-medium">${esc(meta.file_name || 'Shared file')}</span>
+                <span class="truncate text-[15px] font-medium">${esc(meta.file_name || (isF ? 'Shared folder' : 'Shared file'))}</span>
                 ${isNew ? '<span class="shrink-0 rounded-full bg-[#188038] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">New</span>' : ''}
               </span>
               <span class="block truncate text-xs text-[#5f6368] dark:text-[#9aa0a6]">
-                ${modeLabel} by <strong>@${esc(s.owner_username || 'owner')}</strong> · ${esc(formatSize(meta.file_size))}${when ? ` · ${esc(formatDate(when))}` : ''}
+                ${modeLabel} by <strong>@${esc(s.owner_username || 'owner')}</strong> · ${isF ? 'Live folder' : esc(formatSize(meta.file_size))}${when ? ` · ${esc(formatDate(when))}` : ''}
               </span>
             </span>
           </button>
           <div class="flex shrink-0 items-center gap-1.5">
-            <button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
-            <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>
+            ${isF
+              ? `<button type="button" data-open-share="${esc(s.id)}" data-share-list="inbox" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Open folder</button>`
+              : `<button type="button" data-save-share="${esc(s.id)}" class="viewer-chip !border-[#0b57d0] !text-[#0b57d0] dark:!text-[#a8c7fa]">Save to Drive</button>
+                 <button type="button" data-dl-share="${esc(s.id)}" class="viewer-chip">Download</button>`}
           </div>
         </div>`;
     }).join('')}
@@ -3033,6 +3329,10 @@ els.approvalsList?.addEventListener('click', async (e) => {
     const src = openBtn.dataset.shareList === 'mine' ? state.sharedMine : state.sharedInbox;
     const share = src.find((s) => s.id === openBtn.dataset.openShare);
     if (!share) return;
+    if (share.kind === 'folder' || share.meta?.kind === 'folder') {
+      openShareLanding(share.id);
+      return;
+    }
     if (isPreviewable(share.meta || {})) {
       openPreview(share.meta, {
         cacheKey: `share:${share.id}`,
@@ -3943,7 +4243,9 @@ function showItemMenu(anchor, item) {
   const items = [
     { iconName: isFolder ? 'folder' : 'eye', label: 'Open', action: () => openItem(item) },
   ];
-  if (!isFolder) {
+  if (isFolder) {
+    items.push({ iconName: 'share', label: 'Share', action: () => openShareModal(item) });
+  } else {
     items.push({ iconName: 'download', label: 'Download', action: () => downloadFile(fileObj) });
     if (isLinked) {
       items.push({ iconName: 'save', label: 'Make own copy', action: () => materializeLinkedFile(fileObj) });

@@ -33,7 +33,7 @@
 <body class="min-h-dvh bg-[#f8fafd] font-sans text-[#1f1f1f] antialiased dark:bg-[#131314] dark:text-[#e3e3e3]">
   <!-- Shared Link Landing View (?share=<id>) -->
   <main id="share-view" hidden class="flex min-h-dvh items-center justify-center px-4 py-10">
-    <section class="w-full max-w-lg rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="share-view-title">
+    <section id="share-view-shell" class="w-full max-w-lg rounded-[2rem] bg-white p-7 shadow-[0_2px_18px_rgba(60,64,67,.16)] sm:p-9 dark:bg-[#1f1f1f] dark:shadow-none dark:ring-1 dark:ring-white/10" aria-labelledby="share-view-title">
       <div class="mb-6 flex items-center justify-between gap-3">
         <div class="flex items-center gap-3">
           <img src="./icon-192.png" alt="" class="size-11 shrink-0 rounded-2xl shadow-sm" aria-hidden="true" />
@@ -56,11 +56,24 @@
           </div>
         </div>
         <div id="share-file-badges" class="mt-3 flex flex-wrap gap-2 text-xs"></div>
-        <div class="mt-6 flex flex-wrap gap-2.5">
-          <button id="btn-share-preview" type="button" class="h-11 flex-1 rounded-full bg-[#0b57d0] px-5 text-sm font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open in browser</button>
-          <button id="btn-share-download" type="button" class="h-11 flex-1 rounded-full border border-[#747775] px-5 text-sm font-medium transition hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/10">Download</button>
+
+        <!-- Single-file share actions -->
+        <div id="share-file-actions">
+          <div class="mt-6 flex flex-wrap gap-2.5">
+            <button id="btn-share-preview" type="button" class="h-11 flex-1 rounded-full bg-[#0b57d0] px-5 text-sm font-medium text-white transition hover:bg-[#0842a0] disabled:opacity-50">Open in browser</button>
+            <button id="btn-share-download" type="button" class="h-11 flex-1 rounded-full border border-[#747775] px-5 text-sm font-medium transition hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/10">Download</button>
+          </div>
+          <button id="btn-share-save" type="button" class="mt-3 h-11 w-full rounded-full bg-[#d3e3fd] px-5 text-sm font-medium text-[#041e49] transition hover:bg-[#c2d7fa] disabled:opacity-50 dark:bg-[#004a77] dark:text-[#d3e3fd] dark:hover:bg-[#005a91]">Save to My Drive</button>
         </div>
-        <button id="btn-share-save" type="button" class="mt-3 h-11 w-full rounded-full bg-[#d3e3fd] px-5 text-sm font-medium text-[#041e49] transition hover:bg-[#c2d7fa] disabled:opacity-50 dark:bg-[#004a77] dark:text-[#d3e3fd] dark:hover:bg-[#005a91]">Save to My Drive</button>
+
+        <!-- Live shared folder explorer -->
+        <div id="share-folder-wrap" hidden class="mt-5">
+          <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <nav id="share-folder-crumb" class="flex min-w-0 flex-wrap items-center gap-1 text-sm font-medium" aria-label="Shared folder path"></nav>
+            <button id="btn-share-folder-refresh" type="button" class="viewer-chip shrink-0">Refresh</button>
+          </div>
+          <div id="share-folder-list" class="max-h-[55dvh] overflow-y-auto rounded-2xl border border-black/10 bg-[#f8fafd] divide-y divide-black/5 dark:border-white/10 dark:bg-[#131314] dark:divide-white/10"></div>
+        </div>
       </div>
 
       <div id="share-view-error" hidden class="py-4 text-center">

@@ -787,6 +787,7 @@
     const totalSize = Number(meta.file_size) || 0;
     const mimeType = meta.mime_type || 'application/octet-stream';
     const baseUrl = `${workerUrl}/share/${encodeURIComponent(share.id)}/file`;
+    const itemQuery = share.item_id ? `item=${encodeURIComponent(share.item_id)}` : '';
     const authHeaders = token ? { 'X-Bot-Token': token } : {};
 
     const tracker = createSpeedTracker();
@@ -810,7 +811,8 @@
     const copyOne = async (idx) => {
       await controller.waitIfPaused(() => tracker.reset(doneBytes));
       if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const url = isChunked ? `${baseUrl}?part=${idx}` : baseUrl;
+      const qs = [itemQuery, isChunked ? `part=${idx}` : ''].filter(Boolean).join('&');
+      const url = qs ? `${baseUrl}?${qs}` : baseUrl;
       let dlBytes = 0;
       const bytes = await fetchChunkStream(url, authHeaders, {
         signal: controller.signal,

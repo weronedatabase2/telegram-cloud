@@ -46,10 +46,12 @@ const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
 const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.6.1';
+const VERSION = '2.7.0';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
+const INDEX_CHECK_CACHE_TTL_MS = 5 * 1000;
+const INDEX_BODY_CACHE_TTL_MS = 10 * 60 * 1000;
 const WEBHOOK_SYNC_TTL_MS = 10 * 60 * 1000;
 const STREAM_KV_TTL_SECONDS = 4 * 3600;
 const STREAM_MAX_OPEN_RANGE = 4 * 1024 * 1024;   // 4 MiB cap for open-ended Range: bytes=start-
@@ -62,6 +64,8 @@ const MAX_EXPIRY_HOURS = 24 * 365;
 const identityCache = new Map();
 const filePathCache = new Map();
 const streamCache = new Map();
+const indexCheckCache = new Map(); // `${tokenHash}:${chatId}` -> { pinnedMsgId, fileId, expiresAt }
+const indexBodyCache = new Map();  // `${tokenHash}:${chatId}:${pinnedMsgId}` -> { index, expiresAt }
 let webhookSyncedAt = 0;
 
 function parseAllowedOrigins(env) {
@@ -239,16 +243,19 @@ function isExpired(record) {
 }
 
 function publicShareView(record, isOwner = false) {
+  const kind = record.kind === 'folder' || record.meta?.kind === 'folder' ? 'folder' : 'file';
   const view = {
     id: record.id,
+    kind,
     file_internal_id: isOwner ? (record.file_internal_id || null) : undefined,
+    folder_id: isOwner && kind === 'folder' ? (record.folder_id || null) : undefined,
     access: record.access,
     require_approval: record.access === 'invite' ? (record.require_approval !== false) : undefined,
     allowed_users: isOwner ? (record.allowed_users || []) : undefined,
     owner_username: record.owner_username || '',
     created_at: record.created_at,
     expires_at: record.expires_at || null,
-    meta: record.meta,
+    meta: { ...(record.meta || {}), kind },
     is_owner: isOwner,
   };
   if (isOwner && record.access === 'invite') {
@@ -260,6 +267,171 @@ function publicShareView(record, isOwner = false) {
       : [];
   }
   return view;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Live Pinned-Index Resolver (for live folder shares & renamed files)       */
+/* ------------------------------------------------------------------------- */
+
+function isPathUnder(child, ancestor) {
+  if (!ancestor) return true;
+  return child === ancestor || child.startsWith(`${ancestor}/`);
+}
+
+function basePathName(p) {
+  const s = String(p || '').replace(/^\/+|\/+$/g, '');
+  if (!s) return '';
+  const idx = s.lastIndexOf('/');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+async function fetchOwnerLiveIndex(ownerToken, storageChatId, { bypassCheckCache = false } = {}) {
+  const chatId = String(storageChatId || '').trim();
+  if (!ownerToken || !chatId) return { ok: false, status: 500, error: 'Missing storage chat reference.' };
+
+  const tokenHash = await sha256Hex(ownerToken);
+  const checkKey = `${tokenHash}:${chatId}`;
+  let pinnedMsgId = null;
+  let indexFileId = null;
+
+  const cachedCheck = !bypassCheckCache ? indexCheckCache.get(checkKey) : null;
+  if (cachedCheck && Date.now() < cachedCheck.expiresAt) {
+    pinnedMsgId = cachedCheck.pinnedMsgId;
+    indexFileId = cachedCheck.indexFileId;
+  } else {
+    let chatRes;
+    try {
+      chatRes = await fetch(`https://api.telegram.org/bot${ownerToken}/getChat?chat_id=${encodeURIComponent(chatId)}`, { method: 'GET' });
+    } catch (err) {
+      return { ok: false, status: 502, error: 'Could not reach Telegram to read shared folder.' };
+    }
+    let chatPayload = {};
+    try { chatPayload = await chatRes.json(); } catch (err) {}
+    if (!chatRes.ok || !chatPayload.ok || !chatPayload.result) {
+      return { ok: false, status: 404, error: 'The shared folder is no longer accessible.' };
+    }
+    const pinned = chatPayload.result.pinned_message || null;
+    const doc = pinned?.document || null;
+    if (!doc?.file_id) {
+      return { ok: false, status: 404, error: 'Owner Drive index is unavailable.' };
+    }
+    pinnedMsgId = String(pinned.message_id || doc.file_id);
+    indexFileId = String(doc.file_id);
+    if (indexCheckCache.size > 200) indexCheckCache.clear();
+    indexCheckCache.set(checkKey, {
+      pinnedMsgId,
+      indexFileId,
+      expiresAt: Date.now() + INDEX_CHECK_CACHE_TTL_MS,
+    });
+  }
+
+  const bodyKey = `${tokenHash}:${chatId}:${pinnedMsgId}`;
+  const cachedBody = indexBodyCache.get(bodyKey);
+  if (cachedBody && Date.now() < cachedBody.expiresAt) {
+    return { ok: true, index: cachedBody.index };
+  }
+
+  const resolved = await resolveTelegramFilePath(ownerToken, indexFileId);
+  if (!resolved.ok) return resolved;
+
+  const encodedPath = String(resolved.filePath).split('/').map(encodeURIComponent).join('/');
+  let dl;
+  try {
+    dl = await fetch(`https://api.telegram.org/file/bot${ownerToken}/${encodedPath}`, { method: 'GET' });
+  } catch (err) {
+    return { ok: false, status: 502, error: 'Could not load shared Drive index from Telegram.' };
+  }
+  if (!dl.ok) {
+    return { ok: false, status: 502, error: 'Could not download shared Drive index.' };
+  }
+  let index;
+  try { index = await dl.json(); } catch (err) {
+    return { ok: false, status: 500, error: 'Owner Drive index is malformed.' };
+  }
+
+  if (indexBodyCache.size > 50) indexBodyCache.clear();
+  indexBodyCache.set(bodyKey, { index, expiresAt: Date.now() + INDEX_BODY_CACHE_TTL_MS });
+  return { ok: true, index };
+}
+
+function resolveLiveSharedFolder(index, folderId, fallbackPath) {
+  const rawFolders = Array.isArray(index?.folders) ? index.folders : [];
+  const rawFiles = Array.isArray(index?.files) ? index.files : [];
+
+  let currentPath = null;
+  if (folderId) {
+    const byId = rawFolders.find((f) => f && typeof f === 'object' && String(f.id || '') === String(folderId));
+    if (byId && byId.path) currentPath = String(byId.path).replace(/^\/+|\/+$/g, '');
+  }
+  if (!currentPath && fallbackPath) {
+    const cleanFb = String(fallbackPath).replace(/^\/+|\/+$/g, '');
+    const existsInFolders = rawFolders.some((f) => {
+      const p = String(typeof f === 'object' ? f?.path : f || '').replace(/^\/+|\/+$/g, '');
+      return p && isPathUnder(p, cleanFb);
+    });
+    const existsInFiles = rawFiles.some((f) => {
+      const p = String(f?.folder_path || '').replace(/^\/+|\/+$/g, '');
+      return p && isPathUnder(p, cleanFb);
+    });
+    if (existsInFolders || existsInFiles) currentPath = cleanFb;
+  }
+
+  if (!currentPath) {
+    return { ok: false, status: 404, error: 'This shared folder has been deleted by the owner.' };
+  }
+
+  const folderName = basePathName(currentPath) || 'Shared folder';
+  const relFolderSet = new Set();
+  const addRelAncestors = (rel) => {
+    let cur = rel;
+    while (cur) {
+      relFolderSet.add(cur);
+      const slash = cur.lastIndexOf('/');
+      cur = slash >= 0 ? cur.slice(0, slash) : '';
+    }
+  };
+
+  for (const f of rawFolders) {
+    const p = String(typeof f === 'object' ? f?.path : f || '').replace(/^\/+|\/+$/g, '');
+    if (p && p !== currentPath && p.startsWith(`${currentPath}/`)) {
+      addRelAncestors(p.slice(currentPath.length + 1));
+    }
+  }
+
+  const files = [];
+  const rawFileMap = new Map();
+  for (const f of rawFiles) {
+    if (!f || typeof f !== 'object' || !f.id) continue;
+    const fp = String(f.folder_path || '').replace(/^\/+|\/+$/g, '');
+    if (!isPathUnder(fp, currentPath)) continue;
+    // Skip nested un-owned shortcuts that lack Telegram file references in owner's bot.
+    const hasManifest = Array.isArray(f.chunk_manifest) && f.chunk_manifest.length > 0;
+    if (!f.file_id && !hasManifest) continue;
+
+    const relFolder = fp === currentPath ? '' : fp.slice(currentPath.length + 1);
+    if (relFolder) addRelAncestors(relFolder);
+
+    const id = String(f.id);
+    rawFileMap.set(id, f);
+    files.push({
+      id,
+      file_name: String(f.file_name || 'file'),
+      rel_folder: relFolder,
+      file_size: Number(f.file_size) || 0,
+      mime_type: String(f.mime_type || 'application/octet-stream'),
+      uploaded_at: String(f.uploaded_at || ''),
+      chunk_count: hasManifest ? f.chunk_manifest.length : (Number(f.chunk_count) || 0),
+    });
+  }
+
+  const folders = [...relFolderSet].sort((a, b) => a.localeCompare(b));
+  return {
+    ok: true,
+    folder_name: folderName,
+    folders,
+    files,
+    rawFileMap,
+  };
 }
 
 function requireSharingConfigured(env, corsHeaders) {
@@ -826,18 +998,33 @@ async function handleShareCreate(request, env, corsHeaders) {
     return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
   }
 
-  const fileName = String(body.file_name || '').trim().slice(0, 255);
-  const fileSize = Number(body.file_size);
-  const mimeType = String(body.mime_type || 'application/octet-stream').slice(0, 255);
-  const chunkCount = Math.max(0, Math.floor(Number(body.chunk_count) || 0));
+  const kind = body.kind === 'folder' ? 'folder' : 'file';
+  const fileName = String(body.file_name || body.folder_name || '').trim().slice(0, 255);
+  const fileSize = kind === 'folder' ? 0 : Number(body.file_size);
+  const mimeType = kind === 'folder' ? 'inode/directory' : String(body.mime_type || 'application/octet-stream').slice(0, 255);
+  const chunkCount = kind === 'folder' ? 0 : Math.max(0, Math.floor(Number(body.chunk_count) || 0));
   const fileInternalId = String(body.file_internal_id || '').trim().slice(0, 100);
+  const folderId = String(body.folder_id || '').trim().slice(0, 100);
+  const folderPath = String(body.folder_path || '').trim().replace(/^\/+|\/+$/g, '').slice(0, 512);
+  const storageChatId = String(body.storage_chat_id || '').trim().slice(0, 64);
 
   if (!fileName || !Number.isFinite(fileSize) || fileSize < 0) {
-    return jsonResponse({ ok: false, error: 'Valid file_name and file_size are required' }, 400, corsHeaders);
+    return jsonResponse({ ok: false, error: 'Valid name and size are required' }, 400, corsHeaders);
   }
 
   let sealedPayload;
-  if (chunkCount > 0) {
+  if (kind === 'folder') {
+    if (!storageChatId || (!folderId && !folderPath)) {
+      return jsonResponse({ ok: false, error: 'storage_chat_id and folder_id are required to share a folder' }, 400, corsHeaders);
+    }
+    sealedPayload = {
+      token,
+      kind: 'folder',
+      storage_chat_id: storageChatId,
+      folder_id: folderId,
+      folder_path: folderPath,
+    };
+  } else if (chunkCount > 0) {
     if (!Array.isArray(body.chunk_manifest) || body.chunk_manifest.length !== chunkCount) {
       return jsonResponse({ ok: false, error: 'Valid chunk_manifest is required for chunked files' }, 400, corsHeaders);
     }
@@ -851,13 +1038,27 @@ async function handleShareCreate(request, env, corsHeaders) {
     if (cleanManifest.some((m) => !m.telegram_file_id)) {
       return jsonResponse({ ok: false, error: 'Every chunk must include telegram_file_id' }, 400, corsHeaders);
     }
-    sealedPayload = { token, file_id: '', chunk_manifest: cleanManifest };
+    sealedPayload = {
+      token,
+      kind: 'file',
+      storage_chat_id: storageChatId,
+      file_internal_id: fileInternalId,
+      file_id: '',
+      chunk_manifest: cleanManifest,
+    };
   } else {
     const fileId = String(body.file_id || '').trim();
     if (!fileId) {
       return jsonResponse({ ok: false, error: 'file_id is required' }, 400, corsHeaders);
     }
-    sealedPayload = { token, file_id: fileId, chunk_manifest: null };
+    sealedPayload = {
+      token,
+      kind: 'file',
+      storage_chat_id: storageChatId,
+      file_internal_id: fileInternalId,
+      file_id: fileId,
+      chunk_manifest: null,
+    };
   }
 
   const access = body.access === 'restricted'
@@ -918,7 +1119,9 @@ async function handleShareCreate(request, env, corsHeaders) {
   const record = {
     v: 1,
     id: shareId,
-    file_internal_id: fileInternalId,
+    kind,
+    file_internal_id: kind === 'file' ? fileInternalId : '',
+    folder_id: kind === 'folder' ? folderId : '',
     access,
     require_approval: access === 'invite' ? requireApproval : undefined,
     allowed_users: allowedUsers,
@@ -930,6 +1133,7 @@ async function handleShareCreate(request, env, corsHeaders) {
     created_at: new Date().toISOString(),
     expires_at: expiresAt,
     meta: {
+      kind,
       file_name: fileName,
       file_size: fileSize,
       mime_type: mimeType,
@@ -1398,7 +1602,95 @@ async function handleShareSettings(request, shareId, env, corsHeaders) {
   return jsonResponse({ ok: true, share: publicShareView(updated, true) }, 200, corsHeaders);
 }
 
-async function handleShareGet(request, shareId, env, corsHeaders) {
+async function resolveShareTargetFile(record, unsealed, itemId = '') {
+  const isFolder = record.kind === 'folder' || record.meta?.kind === 'folder' || unsealed?.kind === 'folder';
+  if (!isFolder) {
+    return {
+      ok: true,
+      descriptor: {
+        token: unsealed.token,
+        file_name: record.meta?.file_name || 'file',
+        file_size: Number(record.meta?.file_size) || 0,
+        mime_type: record.meta?.mime_type || 'application/octet-stream',
+        file_id: unsealed.file_id || '',
+        chunk_manifest: Array.isArray(unsealed.chunk_manifest) && unsealed.chunk_manifest.length ? unsealed.chunk_manifest : null,
+      },
+    };
+  }
+  const cleanItem = String(itemId || '').trim();
+  if (!cleanItem) {
+    return { ok: false, status: 400, error: 'item query parameter is required to access a file inside a shared folder.' };
+  }
+  const liveIdx = await fetchOwnerLiveIndex(unsealed.token, unsealed.storage_chat_id);
+  if (!liveIdx.ok) return liveIdx;
+  const folder = resolveLiveSharedFolder(liveIdx.index, unsealed.folder_id || record.folder_id, unsealed.folder_path);
+  if (!folder.ok) return folder;
+  const fileRec = folder.rawFileMap.get(cleanItem);
+  if (!fileRec) {
+    return { ok: false, status: 404, error: 'That file is no longer in this shared folder.' };
+  }
+  const manifest = Array.isArray(fileRec.chunk_manifest) && fileRec.chunk_manifest.length
+    ? fileRec.chunk_manifest
+        .map((m, idx) => ({
+          chunk_index: Number.isFinite(Number(m?.chunk_index)) ? Number(m.chunk_index) : idx,
+          telegram_file_id: String(m?.telegram_file_id || '').trim(),
+          chunk_size: Number(m?.chunk_size) || 0,
+        }))
+        .filter((m) => m.telegram_file_id)
+        .sort((a, b) => a.chunk_index - b.chunk_index)
+    : null;
+  return {
+    ok: true,
+    descriptor: {
+      token: unsealed.token,
+      file_name: String(fileRec.file_name || 'file'),
+      file_size: Number(fileRec.file_size) || 0,
+      mime_type: String(fileRec.mime_type || 'application/octet-stream'),
+      file_id: manifest ? '' : String(fileRec.file_id || ''),
+      chunk_manifest: manifest && manifest.length ? manifest : null,
+    },
+  };
+}
+
+async function handleShareMetaUpdate(request, shareId, env, corsHeaders) {
+  const cfgErr = requireSharingConfigured(env, corsHeaders);
+  if (cfgErr) return cfgErr;
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+  if (!SHARE_ID_RE.test(shareId)) {
+    return jsonResponse({ ok: false, error: 'Invalid share link' }, 400, corsHeaders);
+  }
+  const token = extractToken(request);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'Valid X-Bot-Token header is required' }, 401, corsHeaders);
+  }
+  const callerHash = await sha256Hex(token);
+  const record = await kvReadJson(env.SHARES_KV, `share:${shareId}`, null);
+  if (!record || isExpired(record)) {
+    return jsonResponse({ ok: false, error: 'Share not found or expired' }, 404, corsHeaders);
+  }
+  if (record.owner_hash !== callerHash) {
+    return jsonResponse({ ok: false, error: 'Only the owner can update share metadata.' }, 403, corsHeaders);
+  }
+
+  let body;
+  try { body = await request.json(); } catch (err) {
+    return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
+  const newName = String(body?.file_name || body?.folder_name || '').trim().slice(0, 255);
+  if (!newName) {
+    return jsonResponse({ ok: false, error: 'file_name is required' }, 400, corsHeaders);
+  }
+  const updated = {
+    ...record,
+    meta: { ...(record.meta || {}), file_name: newName },
+  };
+  await env.SHARES_KV.put(`share:${shareId}`, JSON.stringify(updated), remainingShareKvOptions(record));
+  return jsonResponse({ ok: true, share: publicShareView(updated, true) }, 200, corsHeaders);
+}
+
+async function handleShareGet(request, shareId, url, env, corsHeaders) {
   const cfgErr = requireSharingConfigured(env, corsHeaders);
   if (cfgErr) return cfgErr;
   if (request.method !== 'GET') {
@@ -1418,7 +1710,51 @@ async function handleShareGet(request, shareId, env, corsHeaders) {
     return jsonResponse(auth.body, auth.status, corsHeaders);
   }
 
-  return jsonResponse({ ok: true, share: publicShareView(record, auth.isOwner) }, 200, corsHeaders);
+  const view = publicShareView(record, auth.isOwner);
+  const bypassCheckCache = url?.searchParams?.get('refresh') === '1';
+
+  let unsealed = null;
+  try { unsealed = await unsealJson(record.sealed, env.SHARE_SECRET); } catch (err) {}
+
+  if (view.kind === 'folder') {
+    if (!unsealed?.token || !unsealed?.storage_chat_id) {
+      return jsonResponse({ ok: false, error: 'Shared folder metadata is incomplete.' }, 500, corsHeaders);
+    }
+    const liveIdx = await fetchOwnerLiveIndex(unsealed.token, unsealed.storage_chat_id, { bypassCheckCache });
+    if (!liveIdx.ok) {
+      return jsonResponse({ ok: false, error: liveIdx.error }, liveIdx.status || 502, corsHeaders);
+    }
+    const resolved = resolveLiveSharedFolder(liveIdx.index, unsealed.folder_id || record.folder_id, unsealed.folder_path);
+    if (!resolved.ok) {
+      return jsonResponse({ ok: false, error: resolved.error }, resolved.status || 404, corsHeaders);
+    }
+    view.meta = {
+      ...view.meta,
+      kind: 'folder',
+      file_name: resolved.folder_name,
+      file_count: resolved.files.length,
+    };
+    view.folder_contents = {
+      folder_name: resolved.folder_name,
+      folders: resolved.folders,
+      files: resolved.files,
+    };
+    return jsonResponse({ ok: true, share: view }, 200, corsHeaders);
+  }
+
+  // Single-file share: best-effort sync live filename from owner's pinned index so renames reflect immediately.
+  if (unsealed?.token && unsealed?.storage_chat_id && (unsealed.file_internal_id || record.file_internal_id)) {
+    const targetId = String(unsealed.file_internal_id || record.file_internal_id);
+    const liveIdx = await fetchOwnerLiveIndex(unsealed.token, unsealed.storage_chat_id, { bypassCheckCache }).catch(() => null);
+    if (liveIdx?.ok && Array.isArray(liveIdx.index?.files)) {
+      const liveFile = liveIdx.index.files.find((f) => f && String(f.id) === targetId);
+      if (liveFile?.file_name) {
+        view.meta = { ...view.meta, file_name: String(liveFile.file_name) };
+      }
+    }
+  }
+
+  return jsonResponse({ ok: true, share: view }, 200, corsHeaders);
 }
 
 async function resolveTelegramFilePath(ownerToken, tgFileId) {
@@ -1883,14 +2219,11 @@ async function handleStreamCreate(request, url, env, corsHeaders) {
     } catch (err) {
       return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
     }
-    descriptor = {
-      token: unsealed.token,
-      file_name: record.meta?.file_name || 'media',
-      file_size: Number(record.meta?.file_size) || 0,
-      mime_type: record.meta?.mime_type || 'application/octet-stream',
-      file_id: unsealed.file_id || '',
-      chunk_manifest: unsealed.chunk_manifest || null,
-    };
+    const target = await resolveShareTargetFile(record, unsealed, body.item_id || '');
+    if (!target.ok) {
+      return jsonResponse({ ok: false, error: target.error }, target.status || 400, corsHeaders);
+    }
+    descriptor = target.descriptor;
   } else {
     const token = extractToken(request);
     if (!token) {
@@ -1989,7 +2322,7 @@ async function handleStreamServe(request, streamId, env, corsHeaders) {
   return serveMultiChunkMediaStream(request, descriptor, corsHeaders);
 }
 
-async function handleShareStream(request, shareId, env, corsHeaders) {
+async function handleShareStream(request, shareId, url, env, corsHeaders) {
   const cfgErr = requireSharingConfigured(env, corsHeaders);
   if (cfgErr) return cfgErr;
   if (!SHARE_ID_RE.test(shareId)) {
@@ -2013,15 +2346,12 @@ async function handleShareStream(request, shareId, env, corsHeaders) {
     return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
   }
 
-  const descriptor = {
-    token: unsealed.token,
-    file_name: record.meta?.file_name || 'media',
-    file_size: Number(record.meta?.file_size) || 0,
-    mime_type: record.meta?.mime_type || 'application/octet-stream',
-    file_id: unsealed.file_id || '',
-    chunk_manifest: unsealed.chunk_manifest || null,
-  };
-  return serveMultiChunkMediaStream(request, descriptor, corsHeaders);
+  const itemId = url?.searchParams?.get('item') || '';
+  const target = await resolveShareTargetFile(record, unsealed, itemId);
+  if (!target.ok) {
+    return jsonResponse({ ok: false, error: target.error }, target.status || 400, corsHeaders);
+  }
+  return serveMultiChunkMediaStream(request, target.descriptor, corsHeaders);
 }
 
 async function handleShareFile(request, shareId, url, env, corsHeaders) {
@@ -2051,25 +2381,31 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
     return jsonResponse({ ok: false, error: 'Could not unlock this shared file.' }, 500, corsHeaders);
   }
 
-  const chunkCount = Number(record.meta?.chunk_count) || 0;
+  const itemId = url.searchParams.get('item') || '';
+  const target = await resolveShareTargetFile(record, unsealed, itemId);
+  if (!target.ok) {
+    return jsonResponse({ ok: false, error: target.error }, target.status || 400, corsHeaders);
+  }
+  const desc = target.descriptor;
+
+  const manifest = Array.isArray(desc.chunk_manifest) && desc.chunk_manifest.length ? desc.chunk_manifest : null;
   let tgFileId;
-  if (chunkCount > 0) {
+  if (manifest) {
     const partParam = url.searchParams.get('part');
     const part = partParam === null ? 0 : parseInt(partParam, 10);
-    const manifest = Array.isArray(unsealed.chunk_manifest) ? unsealed.chunk_manifest : [];
     if (!Number.isFinite(part) || part < 0 || part >= manifest.length) {
       return jsonResponse({ ok: false, error: `Invalid chunk part (expected 0..${Math.max(0, manifest.length - 1)})` }, 400, corsHeaders);
     }
     tgFileId = manifest[part].telegram_file_id;
   } else {
-    tgFileId = unsealed.file_id;
+    tgFileId = desc.file_id;
   }
 
-  if (!tgFileId || !unsealed.token) {
+  if (!tgFileId || !desc.token) {
     return jsonResponse({ ok: false, error: 'Shared file metadata is incomplete.' }, 500, corsHeaders);
   }
 
-  const resolved = await resolveTelegramFilePath(unsealed.token, tgFileId);
+  const resolved = await resolveTelegramFilePath(desc.token, tgFileId);
   if (!resolved.ok) {
     return jsonResponse({ ok: false, error: resolved.error }, resolved.status, corsHeaders);
   }
@@ -2081,7 +2417,7 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
 
   let upstream;
   try {
-    upstream = await fetch(`https://api.telegram.org/file/bot${unsealed.token}/${encodedPath}`, {
+    upstream = await fetch(`https://api.telegram.org/file/bot${desc.token}/${encodedPath}`, {
       method: 'GET',
       headers: upstreamHeaders,
     });
@@ -2097,7 +2433,7 @@ async function handleShareFile(request, shareId, url, env, corsHeaders) {
   }
 
   const respHeaders = new Headers(corsHeaders);
-  respHeaders.set('Content-Type', record.meta?.mime_type || upstream.headers.get('Content-Type') || 'application/octet-stream');
+  respHeaders.set('Content-Type', desc.mime_type || upstream.headers.get('Content-Type') || 'application/octet-stream');
   for (const h of ['Content-Length', 'Content-Range', 'Accept-Ranges']) {
     const v = upstream.headers.get(h);
     if (v) respHeaders.set(h, v);
@@ -2503,13 +2839,13 @@ export default {
       const shareId = rest[0];
       if (rest.length === 1) {
         if (request.method === 'DELETE') return handleShareDelete(request, shareId, env, cors.headers);
-        return handleShareGet(request, shareId, env, cors.headers);
+        return handleShareGet(request, shareId, url, env, cors.headers);
       }
       if (rest.length === 2 && rest[1] === 'file') {
         return handleShareFile(request, shareId, url, env, cors.headers);
       }
       if (rest.length === 2 && rest[1] === 'stream') {
-        return handleShareStream(request, shareId, env, cors.headers);
+        return handleShareStream(request, shareId, url, env, cors.headers);
       }
       if (rest.length === 2 && rest[1] === 'request') {
         return handleShareRequest(request, shareId, env, cors.headers);
@@ -2519,6 +2855,9 @@ export default {
       }
       if (rest.length === 2 && rest[1] === 'settings') {
         return handleShareSettings(request, shareId, env, cors.headers);
+      }
+      if (rest.length === 2 && rest[1] === 'meta') {
+        return handleShareMetaUpdate(request, shareId, env, cors.headers);
       }
       return jsonResponse({ ok: false, error: 'Not found' }, 404, cors.headers);
     }
