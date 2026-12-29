@@ -473,7 +473,7 @@ async function workerJson(path, { method = 'GET', jsonBody = null, includeToken 
   if (!WORKER_URL) return { ok: false, error: WORKER_CONFIG_HINT };
   const headers = {};
   if (includeToken && state.token) headers['X-Bot-Token'] = state.token;
-  const init = { method, headers };
+  const init = { method, headers, cache: 'no-store' };
   if (jsonBody !== null) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(jsonBody);
@@ -507,7 +507,7 @@ async function tgCall(method, { params = null, jsonBody = null, tokenOverride = 
     let res;
     try {
       const headers = { 'X-Bot-Token': token };
-      const init = { method: usePost ? 'POST' : 'GET', headers };
+      const init = { method: usePost ? 'POST' : 'GET', headers, cache: 'no-store' };
       if (usePost) {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(jsonBody);
@@ -1394,20 +1394,41 @@ async function backendValidate(token) {
 }
 
 async function backendChats() {
-  const res = await tgCall('getUpdates', { params: { limit: 100, timeout: 0 } });
+  const allowedUpdates = JSON.stringify(['message', 'edited_message', 'channel_post', 'my_chat_member']);
+  const res = await tgCall('getUpdates', {
+    params: { limit: 100, timeout: 0, allowed_updates: allowedUpdates },
+  });
   if (!res.ok) return { ok: false, error: res.error || 'Failed to fetch chats.' };
+
+  let updates = Array.isArray(res.result) ? res.result : [];
+  // If queue is full (100 oldest updates), also fetch the newest 30 via negative offset so a fresh /start is never hidden!
+  if (updates.length >= 100) {
+    const tail = await tgCall('getUpdates', {
+      params: { offset: -30, limit: 30, timeout: 0, allowed_updates: allowedUpdates },
+      maxAttempts: 2,
+    }).catch(() => null);
+    if (tail?.ok && Array.isArray(tail.result)) {
+      updates = [...updates, ...tail.result];
+    }
+  }
+
   const seen = new Set();
   const chats = [];
-  for (const update of res.result || []) {
-    const msg = update.message || update.edited_message || update.channel_post;
-    const chat = msg?.chat;
+  // Walk newest-first so the most recently messaged /start chat appears first.
+  for (let i = updates.length - 1; i >= 0; i--) {
+    const update = updates[i];
+    const chat =
+      update.message?.chat ||
+      update.edited_message?.chat ||
+      update.channel_post?.chat ||
+      update.my_chat_member?.chat;
     if (!chat) continue;
     const cid = String(chat.id);
     if (seen.has(cid)) continue;
     seen.add(cid);
     chats.push({
       id: cid, type: chat.type,
-      title: chat.title || chat.first_name || 'Unknown',
+      title: chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(' ') || (chat.username ? `@${chat.username}` : 'Unknown'),
       username: chat.username || null,
     });
   }
@@ -2629,11 +2650,45 @@ els.btnCopyHandle.addEventListener('click', () => {
   const handle = state.verifiedUsername || state.bot?.username;
   if (handle) copyText(`@${handle}`, `Copied @${handle}`);
 });
-async function refreshChatsUI() {
-  setBusy(els.btnRefreshChats, true, 'Refreshing…');
+let setupChatPollTimer = null;
+let setupChatFocusCleanup = null;
+let setupChatPollInFlight = false;
+
+function stopSetupChatPolling() {
+  if (setupChatPollTimer) { clearInterval(setupChatPollTimer); setupChatPollTimer = null; }
+  if (setupChatFocusCleanup) { setupChatFocusCleanup(); setupChatFocusCleanup = null; }
+}
+
+function startSetupChatPolling() {
+  stopSetupChatPolling();
+  const pollOnce = () => {
+    if (els.setupView.hidden || els.step2.hidden || !state.token) {
+      stopSetupChatPolling();
+      return;
+    }
+    if (document.visibilityState === 'visible') {
+      refreshChatsUI({ silent: true });
+    }
+  };
+  setupChatPollTimer = setInterval(pollOnce, 2500);
+  const onReturn = () => {
+    if (document.visibilityState === 'visible') pollOnce();
+  };
+  document.addEventListener('visibilitychange', onReturn);
+  window.addEventListener('focus', pollOnce);
+  setupChatFocusCleanup = () => {
+    document.removeEventListener('visibilitychange', onReturn);
+    window.removeEventListener('focus', pollOnce);
+  };
+}
+
+async function refreshChatsUI({ silent = false } = {}) {
+  if (setupChatPollInFlight) return;
+  setupChatPollInFlight = true;
+  if (!silent) setBusy(els.btnRefreshChats, true, 'Refreshing…');
   try {
+    const prevValue = els.chatsSelect.value;
     const json = await backendChats();
-    els.chatsSelect.innerHTML = '';
     const chats = json.ok ? [...(json.chats || [])] : [];
     const cached = await readDriveCache(state.tokenHash);
     if (cached?.storageChatId && !chats.some((c) => String(c.id) === String(cached.storageChatId))) {
@@ -2642,6 +2697,8 @@ async function refreshChatsUI() {
         title: cached.storageChatTitle || `Saved chat (${cached.storageChatId})`,
       });
     }
+
+    els.chatsSelect.innerHTML = '';
     if (chats.length) {
       const ph = document.createElement('option'); ph.value = ''; ph.textContent = 'Choose a chat'; els.chatsSelect.appendChild(ph);
       chats.forEach((c) => {
@@ -2649,16 +2706,25 @@ async function refreshChatsUI() {
         opt.value = c.id; opt.dataset.title = c.title || '';
         opt.textContent = c.title || 'Chat'; els.chatsSelect.appendChild(opt);
       });
-      const preferred = state.storageChatId || cached?.storageChatId;
+      const preferred = prevValue || state.storageChatId || cached?.storageChatId || (chats.length === 1 ? chats[0].id : '');
       if (preferred && chats.some((c) => String(c.id) === String(preferred))) els.chatsSelect.value = String(preferred);
       els.noChatsHelp.hidden = true; els.chatsSelect.disabled = false; els.btnSetup.disabled = false;
+      stopSetupChatPolling();
+      if (silent) toast(`Found chat “${chats[0].title}” — ready to open!`);
     } else {
-      const opt = document.createElement('option'); opt.value = ''; opt.textContent = 'No chats found'; opt.disabled = true; els.chatsSelect.appendChild(opt);
+      const opt = document.createElement('option'); opt.value = ''; opt.textContent = 'Waiting for /start in Telegram…'; opt.disabled = true; els.chatsSelect.appendChild(opt);
       els.noChatsHelp.hidden = false; els.chatsSelect.disabled = true; els.btnSetup.disabled = true;
-      if (!json.ok && json.error) setupError(json.error);
+      if (!json.ok && json.error && !silent) setupError(json.error);
+      if (!els.setupView.hidden && !els.step2.hidden && !setupChatPollTimer) {
+        startSetupChatPolling();
+      }
     }
-  } catch (e) { setupError('Network problem. Please try again.'); }
-  finally { setBusy(els.btnRefreshChats, false); }
+  } catch (e) {
+    if (!silent) setupError('Network problem. Please try again.');
+  } finally {
+    setupChatPollInFlight = false;
+    if (!silent) setBusy(els.btnRefreshChats, false);
+  }
 }
 els.btnValidate.addEventListener('click', async () => {
   if (!WORKER_URL) return setupError(WORKER_CONFIG_HINT);
@@ -2679,11 +2745,12 @@ els.btnValidate.addEventListener('click', async () => {
   } catch (e) { setupError('Network problem. Please try again.'); }
   finally { setBusy(els.btnValidate, false); }
 });
-els.btnRefreshChats.addEventListener('click', refreshChatsUI);
-els.btnCancelSetup.addEventListener('click', () => { els.step2.hidden = true; els.step1.hidden = false; els.tokenInput.focus({ preventScroll: true }); });
+els.btnRefreshChats.addEventListener('click', () => refreshChatsUI());
+els.btnCancelSetup.addEventListener('click', () => { stopSetupChatPolling(); els.step2.hidden = true; els.step1.hidden = false; els.tokenInput.focus({ preventScroll: true }); });
 els.btnSetup.addEventListener('click', async () => {
   const chatId = els.chatsSelect.value;
   if (!chatId) return setupError('Choose a chat first.');
+  stopSetupChatPolling();
   const opt = els.chatsSelect.options[els.chatsSelect.selectedIndex];
   const chatTitle = opt?.dataset.title || opt?.textContent || '';
   setBusy(els.btnSetup, true, 'Opening…');

@@ -45,8 +45,8 @@ const TOKEN_RE = /^\d{5,16}:[A-Za-z0-9_-]{20,}$/;
 const USERNAME_RE = /^[a-z0-9_]{3,64}$/;
 const SHARE_ID_RE = /^[A-Za-z0-9]{8,24}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9]{16,40}$/;
-const NONCE_RE = /^v_[A-Za-z0-9]{16,40}$/;
-const VERSION = '2.7.0';
+const NONCE_RE = /^(?:v_[A-Za-z0-9]{16,40}|s_[A-Za-z0-9_-]{62})$/;
+const VERSION = '2.7.1';
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
 const FILE_PATH_CACHE_TTL_MS = 30 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -159,6 +159,68 @@ function base64ToBytes(b64) {
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(str) {
+  const b64 = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  return base64ToBytes(b64 + pad);
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signVerifyHmac(dataBytes, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(secret)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, dataBytes));
+  return sig.subarray(0, 10);
+}
+
+// 46 raw bytes (32B owner_hash + 4B exp_sec + 10B HMAC) -> 62 base64url chars -> "s_" + 62 = 64 chars (Telegram deep-link max).
+async function createSignedVerifyToken(ownerHashHex, ttlSeconds, secret) {
+  const hashBytes = hexToBytes(ownerHashHex);
+  const expSec = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const payload = new Uint8Array(36);
+  payload.set(hashBytes, 0);
+  new DataView(payload.buffer).setUint32(32, expSec, false);
+  const mac = await signVerifyHmac(payload, secret);
+  const full = new Uint8Array(46);
+  full.set(payload, 0);
+  full.set(mac, 36);
+  return `s_${bytesToBase64Url(full)}`;
+}
+
+async function verifySignedVerifyToken(tokenStr, secret) {
+  if (!tokenStr || !tokenStr.startsWith('s_')) return null;
+  let full;
+  try { full = base64UrlToBytes(tokenStr.slice(2)); } catch (err) { return null; }
+  if (full.length !== 46) return null;
+  const payload = full.subarray(0, 36);
+  const providedMac = full.subarray(36, 46);
+  const expectedMac = await signVerifyHmac(payload, secret);
+  let diff = 0;
+  for (let i = 0; i < 10; i++) diff |= (providedMac[i] ^ expectedMac[i]);
+  if (diff !== 0) return null;
+  const expSec = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(32, false);
+  if (Math.floor(Date.now() / 1000) > expSec) return { expired: true };
+  return { expired: false, owner_hash: bytesToHex(payload.subarray(0, 32)) };
 }
 
 async function importSealKey(secret) {
@@ -579,17 +641,8 @@ async function handleVerifyStart(request, url, env, corsHeaders) {
     return jsonResponse({ ok: false, error: hook.error }, 502, corsHeaders);
   }
 
-  const nonce = `v_${randomShareId(22)}`;
-  await env.SHARES_KV.put(
-    `verify_nonce:${nonce}`,
-    JSON.stringify({
-      owner_hash: caller.hash,
-      bot_username: caller.rawUsername || caller.username,
-      status: 'pending',
-      created_at: new Date().toISOString(),
-    }),
-    { expirationTtl: VERIFY_NONCE_TTL_SECONDS }
-  );
+  // Stateless HMAC-signed token (64 chars exact) eliminates cross-region KV propagation lag when user taps START right away!
+  const nonce = await createSignedVerifyToken(caller.hash, VERIFY_NONCE_TTL_SECONDS, env.SHARE_SECRET);
 
   return jsonResponse(
     {
@@ -651,37 +704,53 @@ async function handleVerifyWebhook(request, env) {
     return new Response('ok', { status: 200 });
   }
 
-  const nonceKey = `verify_nonce:${nonce}`;
-  const nonceRec = await kvReadJson(env.SHARES_KV, nonceKey, null);
-  if (!nonceRec || !nonceRec.owner_hash) {
-    await sendVerifyBotMessage(
-      verifyToken,
-      chatId,
-      'That verification link has expired. Return to Telegram Cloud and tap Verify again.'
-    );
-    return new Response('ok', { status: 200 });
+  // Resolve owner_hash instantly via HMAC for s_ tokens (zero KV read / zero eventual-consistency lag),
+  // falling back to KV lookup for legacy v_ nonces.
+  let ownerHash = null;
+  let legacyNonceRec = null;
+  if (nonce.startsWith('s_')) {
+    const verified = await verifySignedVerifyToken(nonce, env.SHARE_SECRET);
+    if (!verified || verified.expired) {
+      await sendVerifyBotMessage(
+        verifyToken,
+        chatId,
+        'That verification link has expired. Return to Telegram Cloud and tap Verify again.'
+      );
+      return new Response('ok', { status: 200 });
+    }
+    ownerHash = verified.owner_hash;
+  } else {
+    legacyNonceRec = await kvReadJson(env.SHARES_KV, `verify_nonce:${nonce}`, null);
+    if (!legacyNonceRec || !legacyNonceRec.owner_hash) {
+      await sendVerifyBotMessage(
+        verifyToken,
+        chatId,
+        'That verification link has expired. Return to Telegram Cloud and tap Verify again.'
+      );
+      return new Response('ok', { status: 200 });
+    }
+    ownerHash = legacyNonceRec.owner_hash;
   }
 
+  const doneKeySuffix = nonce.startsWith('s_') ? (await sha256Hex(nonce)).slice(0, 24) : nonce;
   const rawUsername = String(from.username || '').trim();
   const normUsername = normalizeUsername(rawUsername);
   if (!normUsername) {
     const errMsg = 'Your Telegram account does not have a @username yet. Set one in Telegram Settings → Username, then try again.';
+    if (legacyNonceRec) {
+      await env.SHARES_KV.put(
+        `verify_nonce:${nonce}`,
+        JSON.stringify({ ...legacyNonceRec, status: 'error', error: errMsg }),
+        { expirationTtl: 180 }
+      );
+    }
     await env.SHARES_KV.put(
-      nonceKey,
-      JSON.stringify({
-        ...nonceRec,
-        status: 'error',
-        error: errMsg,
-      }),
-      { expirationTtl: 180 }
-    );
-    await env.SHARES_KV.put(
-      `verify_done:${nonce}`,
+      `verify_done:${doneKeySuffix}`,
       '1',
       {
         expirationTtl: 180,
         metadata: {
-          owner_hash: nonceRec.owner_hash,
+          owner_hash: ownerHash,
           status: 'error',
           error: errMsg,
         },
@@ -695,7 +764,6 @@ async function handleVerifyWebhook(request, env) {
     return new Response('ok', { status: 200 });
   }
 
-  const ownerHash = nonceRec.owner_hash;
   const verifiedAt = new Date().toISOString();
 
   // Clean up any prior binding for this storage bot or this Telegram handle.
@@ -708,50 +776,57 @@ async function handleVerifyWebhook(request, env) {
     await env.SHARES_KV.delete(`user_handle:${prevForHandle.owner_hash}`);
   }
 
-  await env.SHARES_KV.put(
-    `user_handle:${ownerHash}`,
-    JSON.stringify({
-      username: normUsername,
-      raw_username: rawUsername,
-      telegram_id: String(from.id || ''),
-      method: 'webhook',
-      verified_at: verifiedAt,
-    })
-  );
-  await env.SHARES_KV.put(
-    `handle_owner:${normUsername}`,
-    JSON.stringify({
-      owner_hash: ownerHash,
-      telegram_id: String(from.id || ''),
-      method: 'webhook',
-      verified_at: verifiedAt,
-    })
-  );
-  await env.SHARES_KV.put(
-    nonceKey,
-    JSON.stringify({
-      ...nonceRec,
-      status: 'verified',
-      username: normUsername,
-      raw_username: rawUsername,
-      verified_at: verifiedAt,
-    }),
-    { expirationTtl: 180 }
-  );
-  // Separate completion key with metadata so kv.list() reads it immediately without Cloudflare KV's 60s get() edge cache.
-  await env.SHARES_KV.put(
-    `verify_done:${nonce}`,
-    '1',
-    {
-      expirationTtl: 180,
-      metadata: {
-        owner_hash: ownerHash,
-        status: 'verified',
-        username: rawUsername,
+  const writes = [
+    env.SHARES_KV.put(
+      `user_handle:${ownerHash}`,
+      JSON.stringify({
+        username: normUsername,
+        raw_username: rawUsername,
+        telegram_id: String(from.id || ''),
+        method: 'webhook',
         verified_at: verifiedAt,
-      },
-    }
-  );
+      })
+    ),
+    env.SHARES_KV.put(
+      `handle_owner:${normUsername}`,
+      JSON.stringify({
+        owner_hash: ownerHash,
+        telegram_id: String(from.id || ''),
+        method: 'webhook',
+        verified_at: verifiedAt,
+      })
+    ),
+    // Separate completion key with metadata so kv.list() reads it immediately without Cloudflare KV's 60s get() edge cache.
+    env.SHARES_KV.put(
+      `verify_done:${doneKeySuffix}`,
+      '1',
+      {
+        expirationTtl: 300,
+        metadata: {
+          owner_hash: ownerHash,
+          status: 'verified',
+          username: rawUsername,
+          verified_at: verifiedAt,
+        },
+      }
+    ),
+  ];
+  if (legacyNonceRec) {
+    writes.push(
+      env.SHARES_KV.put(
+        `verify_nonce:${nonce}`,
+        JSON.stringify({
+          ...legacyNonceRec,
+          status: 'verified',
+          username: normUsername,
+          raw_username: rawUsername,
+          verified_at: verifiedAt,
+        }),
+        { expirationTtl: 180 }
+      )
+    );
+  }
+  await Promise.all(writes);
 
   await sendVerifyBotMessage(
     verifyToken,
@@ -887,12 +962,13 @@ async function handleVerifyStatus(request, url, env, corsHeaders) {
   }
 
   const callerHash = await sha256Hex(token);
+  const doneKeySuffix = nonce.startsWith('s_') ? (await sha256Hex(nonce)).slice(0, 24) : nonce;
 
-  // Check uncached kv.list() on verify_done:<nonce> first to avoid Cloudflare KV's 60s get() edge cache.
+  // Check uncached kv.list() on verify_done:<suffix> first to avoid Cloudflare KV's 60s get() edge cache.
   if (typeof env.SHARES_KV.list === 'function') {
     try {
-      const doneList = await env.SHARES_KV.list({ prefix: `verify_done:${nonce}`, limit: 1 });
-      const hit = doneList?.keys?.find((k) => k.name === `verify_done:${nonce}`);
+      const doneList = await env.SHARES_KV.list({ prefix: `verify_done:${doneKeySuffix}`, limit: 1 });
+      const hit = doneList?.keys?.find((k) => k.name === `verify_done:${doneKeySuffix}`);
       const meta = hit?.metadata;
       if (meta) {
         if (meta.owner_hash && meta.owner_hash !== callerHash) {
@@ -914,6 +990,17 @@ async function handleVerifyStatus(request, url, env, corsHeaders) {
         }
       }
     } catch (err) {}
+  }
+
+  if (nonce.startsWith('s_')) {
+    const verified = await verifySignedVerifyToken(nonce, env.SHARE_SECRET);
+    if (!verified || verified.expired) {
+      return jsonResponse({ ok: true, status: 'expired' }, 200, corsHeaders);
+    }
+    if (verified.owner_hash !== callerHash) {
+      return jsonResponse({ ok: false, error: 'Forbidden' }, 403, corsHeaders);
+    }
+    return jsonResponse({ ok: true, status: 'pending' }, 200, corsHeaders);
   }
 
   const rec = await kvReadJson(env.SHARES_KV, `verify_nonce:${nonce}`, null);
